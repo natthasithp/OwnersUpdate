@@ -40,10 +40,8 @@ Python 3.10 or newer on Linux, Docker with Compose v2. No Python dependencies. M
 
 ## Install
 
-It is not on PyPI yet. Install it from GitHub:
-
 ```
-pip install "git+https://github.com/natthasithp/OwnersUpdate@v0.1.0"
+pip install ownersupdate
 ```
 
 ## Use

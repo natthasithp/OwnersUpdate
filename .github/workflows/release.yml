@@ -1,6 +1,6 @@
 name: release
 
-# A pushed tag makes a GitHub release marked as a pre-release. It does not upload to PyPI.
+# A pushed tag makes a GitHub release marked as a pre-release. publish.yml uploads the same tag to PyPI.
 on:
   push:
     tags: ["v*"]

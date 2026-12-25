@@ -3,9 +3,9 @@ name: publish
 permissions:
   contents: read
 
-# PyPI upload: only by hand, and only on a tag (Actions > publish > Run workflow > choose the tag). A pushed tag starts nothing here.
 on:
-  workflow_dispatch:
+  push:
+    tags: ["v*"]
 
 jobs:
   build:

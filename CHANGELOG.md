@@ -11,4 +11,3 @@ First release.
 - `back`, `keep`, `list`, `forget`, and `plan`, which changes nothing.
 - `renovate` writes the Renovate rules from the same policy the updater obeys.
 - Alpha: try it on a copy first. The fixes made after an independent check are proven only by our own tests.
-- On GitHub only, not on PyPI yet.
