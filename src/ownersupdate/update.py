@@ -408,38 +408,16 @@ class Updater:
         except Refused as e:
             return Result("refused", service, reason=str(e))
 
-    @staticmethod
-    def _remote(ref):
-        """(bytes to download, names the image would have here), or None when the registry does not say"""
-        def ask(name):
-            r = sh(["docker", "buildx", "imagetools", "inspect", "--raw", name], timeout=60)
-            if r.returncode:                                 # no buildx here; the older way takes half a minute
-                r = sh(["docker", "manifest", "inspect", name], timeout=90)
-            return json.loads(r.stdout) if not r.returncode else {}
-        try:
-            m, names = ask(ref), set()
-            if "manifests" in m:
-                system, arch = docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").split("/")
-                fit = [x["digest"] for x in m["manifests"] if (x.get("platform") or {}).get("os") == system
-                       and x["platform"].get("architecture") == arch]
-                names = {fit[0]}
-                m = ask("%s@%s" % (split_ref(ref)[0], fit[0]))
-            return sum(x["size"] for x in m["layers"]), names | {m["config"]["digest"]}
-        except (ValueError, KeyError, IndexError, TypeError, RuntimeError):
-            return None
-
     def _image_room(self, ref, reserve_gb, image_id):
-        """Room for the new image, before it is pulled. Layers we have already are counted too: the registry names them
-        differently, so this asks for more than is needed, never for less."""
-        there = self._remote(ref)
-        if there and image_id in there[1]:
+        """Room for the new image, before it is pulled. Its size is guessed from the present one: asking the registry would
+        count as a pull each time, and Docker Hub allows few of them."""
+        if split_ref(ref)[2] and sh(["docker", "image", "inspect", ref]).returncode == 0:
             return
-        # packed and unpacked lie side by side for a while; unpacked is mostly two to three times the download
-        want = 4 * there[0] if there else 2 * inspect(image_id)[0]["Size"]
+        want = 2 * inspect(image_id)[0]["Size"]              # packed and unpacked lie side by side for a while
         free = shutil.disk_usage(copies.docker_root()).free
         if free < want + reserve_gb * 1e9:
-            raise Refused("not enough room to pull %s: %.1f GB free, %.1f GB needed (%s, and %s GB reserve)" % (
-                ref, free / 1e9, want / 1e9 + reserve_gb, "4 times the download" if there else "2 times the present image", reserve_gb))
+            raise Refused("not enough room to pull %s: %.1f GB free, %.1f GB needed (twice the present image, and %s GB reserve)" % (
+                ref, free / 1e9, want / 1e9 + reserve_gb, reserve_gb))
 
     def _young(self, plan, new, s):
         """why this release has to wait, or None"""

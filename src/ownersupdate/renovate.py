@@ -12,7 +12,8 @@ def rules(services):
     by = {}
     for name, ref, s in services:
         repo = split_ref(ref)[0]
-        have = by.setdefault(repo, {"names": [], "policy": "all", "wait": {"major": 0, "minor": 0, "patch": 0}, "versions": None, "withdrawn": set()})
+        have = by.setdefault(repo, {"names": [], "policy": "all", "wait": {"major": 0, "minor": 0, "patch": 0},
+                                    "versions": None, "withdrawn": set()})
         have["names"].append(name)
         have["policy"] = max(have["policy"], s["policy"], key=RANK.get)
         for step in have["wait"]:

@@ -19,7 +19,7 @@ if [ $new = 1 ]; then echo "format 2" > /data/format; rm -f /data/only-old; echo
 else grep -q "format 1" /data/format 2>/dev/null || [ ! -e /data/format ] || { echo cannot read; exit 1; }
      echo "format 1" > /data/format; [ -e /data/log ] || { echo first > /data/log; echo x > /data/only-old; }; fi
 trap 'exit 0' TERM; touch /tmp/ready; while :; do sleep 0.2; done
-""" % NEW.split(":")[1]
+""" % NEW.rsplit(":", 1)[1]
 HEALTH = {"test": ["CMD", "test", "-e", "/tmp/ready"], "interval": "1s", "timeout": "2s", "retries": 3, "start_interval": "1s",
           "start_period": "10s"}
 
@@ -72,7 +72,7 @@ def test_new_version_that_never_starts(stack):
 
 def test_the_database_of_a_service_goes_back_with_it(stack):
     db = {"image": OLD, "command": ["sleep", "10000"], "volumes": ["data:/data"], "init": True}
-    code = "grep -q '%s' /etc/alpine-release && echo migrated > /shared/schema; sleep 10000" % NEW.split(":")[1]
+    code = "grep -q '%s' /etc/alpine-release && echo migrated > /shared/schema; sleep 10000" % NEW.rsplit(":", 1)[1]
     stack.write({"db": db, "app": {"image": OLD, "command": ["sh", "-c", code], "init": True, "volumes": ["data:/shared"]}},
                 {"app": {"with": ["db"], "check": ["test ! -e /shared/schema"]}})
     stack.up()
@@ -107,10 +107,10 @@ def test_refusals(stack, tmp_path):
         assert r.status == "refused", r
         return r.reason
     assert "policy patch does not allow" in why(policy="patch")
-    assert "withdrawn" in why(withdrawn=[NEW.split(":")[1]])
+    assert "withdrawn" in why(withdrawn=[NEW.rsplit(":", 1)[1]])
     assert "another image" in why("busybox:1")
     assert "not enough room" in why(reserve_gb=10 ** 6)
-    assert "cannot pull" in why("alpine:3.99.99")
+    assert "cannot pull" in why(OLD.rsplit(":", 1)[0] + ":3.99.99")
     assert "unknown setting" in why(skips=[])
     why("busybox:1")                                             # the settings are in order again
     stack.file.write_text(stack.file.read_text().replace("restart:", "environment: {A: '1'}\n    restart:"))

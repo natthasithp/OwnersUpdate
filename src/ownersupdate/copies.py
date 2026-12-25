@@ -145,7 +145,8 @@ def build(up, run, source, image):
     others = [n for n in group(p, run) if n != run["service"]]
     for n in others:
         services[n] = _service(p, run, n, p.container(n)["Image"])
-    lines = ["name: " + name, "volumes: " + json.dumps({"copy%d" % i: {"name": m["source"], "external": True} for i, m in enumerate(mounts)}),
+    volumes = {"copy%d" % i: {"name": m["source"], "external": True} for i, m in enumerate(mounts)}
+    lines = ["name: " + name, "volumes: " + json.dumps(volumes),
              "networks: " + json.dumps({"default": {"internal": True, "driver_opts": {
                  "com.docker.network.bridge.gateway_mode_ipv%d" % v: "isolated" for v in (4, 6)}}})]
     for kind in ("secrets", "configs"):

@@ -122,6 +122,15 @@ def policy_refusal(settings, old_tag, new_tag):
     return None
 
 
+def _one_dollar(x):
+    """`docker compose config` prints every $ as $$ again, so that its output can be read as a compose file"""
+    if isinstance(x, dict):
+        return {k: _one_dollar(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_one_dollar(v) for v in x]
+    return x.replace("$$", "$") if isinstance(x, str) else x
+
+
 class Project:
     """one compose project, as `docker compose` itself reads it"""
 
@@ -130,7 +139,7 @@ class Project:
         self.env_files, self.name = [os.path.abspath(e) for e in env_files], name
         self.config = self.read()
         self.name = self.name or self.config["name"]
-        self._settings = settings if settings is not None else self.config.get("x-ownersupdate") or {}
+        self._settings = settings if settings is not None else _one_dollar(self.config.get("x-ownersupdate") or {})
 
     @staticmethod
     def _default_file():

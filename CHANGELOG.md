@@ -10,6 +10,7 @@
   old behaviour back. The Renovate rules follow.
 - There must be room for the new image before it is pulled.
 - An update is refused when the way back is not open: the old image or a file the service starts with is gone.
+- Fixed: a `$` in a setting in the compose file (written `$$`) reached the shell as `$$`.
 - README: a check runs again on the old version after a roll-back, so it must only read.
 
 ## 0.1.0

@@ -177,20 +177,17 @@ def test_a_young_release_waits_and_a_security_fix_does_not(stack, monkeypatch):
     assert up._young({"service": "app", "old": OLD}, up._pull(NEW)[0], up.p.settings("app")) is None
     monkeypatch.undo()
     monkeypatch.setattr(update, "_born", lambda created: update.time.time())
-    stack.write({"app": app()}, {"app": {"security": "test \"${OWNERSUPDATE_NEW%%@*}\" = no"}})
+    stack.write({"app": app()}, {"app": {"security": "test \"$${OWNERSUPDATE_NEW%%@*}\" = no"}})
     assert stack.updater().update("app", NEW).status == "waiting"
-    stack.write({"app": app()}, {"app": {"security": "test \"${OWNERSUPDATE_NEW%%@*}\" = " + NEW}})
+    stack.write({"app": app()}, {"app": {"security": "test \"$${OWNERSUPDATE_NEW%%@*}\" = " + NEW}})
     assert stack.updater().update("app", NEW).status == "updated"
 
 
 def test_no_room_for_the_image_is_noticed_before_the_pull(stack, monkeypatch):
     up = ready(stack)
-    size, names = up._remote(NEW)
-    assert 10 ** 6 < size < 10 ** 7 and any(n.startswith("sha256:") for n in names)
-    assert up._remote("localhost:1/none:1") is None
     pulled = []
     monkeypatch.setattr(up, "_pull", lambda ref: pulled.append(ref))
-    monkeypatch.setattr(up, "_remote", lambda ref: (10 ** 15, set()))
+    monkeypatch.setattr(update, "inspect", lambda *a: [dict(x, Size=10 ** 15) for x in inspect(*a)])
     r = up.update("app", NEW)
     assert r.status == "refused" and "not enough room to pull" in r.reason and not pulled, r
 

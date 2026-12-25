@@ -95,7 +95,8 @@ def main(argv=None):
             for n in a.service or sorted(project.config["services"]):
                 for r in up.runs(n):
                     print(json.dumps(r) if a.json else "%s  %s  %-12s %s -> %s\n    %s" % (
-                        r["id"], n, (r["kind"] + " " if r.get("kind", "update") != "update" else "") + r["phase"], r["old"].split("@")[0], r["new"].split("@")[0], r["folder"]))
+                        r["id"], n, (r["kind"] + " " if r.get("kind", "update") != "update" else "") + r["phase"],
+                        r["old"].split("@")[0], r["new"].split("@")[0], r["folder"]))
             return 0
         if a.cmd == "forget":
             if a.keep < 0:

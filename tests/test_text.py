@@ -157,3 +157,13 @@ def test_a_container_that_ends_while_we_look_is_no_error(monkeypatch):
     for err in ("", "Cannot connect to the Docker daemon", "Error: No such object: b\npermission denied"):
         with pytest.raises(RuntimeError):
             answer(err)
+
+
+def test_a_dollar_in_the_compose_file_reaches_the_command_once(monkeypatch):
+    """what `docker compose config` prints for a `$$` in the file is `$$` again"""
+    mine = {"services": {"a": {"check": ["t $${A}"], "counts": {"n": "echo $$(x)"}}}}
+    monkeypatch.setattr(project.Project, "read", lambda self: {"name": "p", "services": {}, "x-ownersupdate": mine})
+    s = project.Project(["compose.yaml"]).settings("a")
+    assert s["check"] == ["t ${A}"] and s["counts"] == {"n": "echo $(x)"}
+    s = project.Project(["compose.yaml"], settings=mine).settings("a")          # given from Python: as it is
+    assert s["check"] == ["t $${A}"]

@@ -109,7 +109,8 @@ this backup can be used; the service is not stopped for it.
   refused. Folders mounted read-only are the real ones, read-only.
 - A service that needs the internet or another service to start will fail its trial. Name what it needs in `with` (data copied
   too) or in `trial_with` (started without data).
-- `check` runs in the copy. `check_host` does not: on this machine it would look at the real service. A service with `dumps`
+- `check` runs in the copy. `check_host` does not: on this machine it would look at the real service. An image without a shell
+  can only use `check_host`, so its trial shows no more than that the new version starts and stays up. A service with `dumps`
   cannot be tried.
 - It needs Docker 28 or newer, room for one more copy and the data unpacked (a drill: three copies and twice the data unpacked),
   and the memory for a second container meanwhile. When there is no room, it refuses first.
@@ -140,6 +141,8 @@ The age is the build date the image states. If it states none, the days count fr
 same tag does not wait: it is mostly there to bring fixes.
 
 ### Settings
+
+In the compose file, write `$$` for every `$` in a command; Compose would replace a single one itself.
 
 Under `services: <name>:`, or under `defaults:` for all.
 
@@ -180,8 +183,8 @@ print(r.status, r.reason, r.exit_code)
 
 ## Before anything is stopped
 
-- There is room for the new image, before it is pulled. The registry says how large the download is, but not which layers are here
-  already, so this asks for more than is needed.
+- There is room for the new image, before it is pulled: twice the size of the present one. This is a guess, made without asking the
+  registry, because each question counts as a pull there.
 - There is room for the copies.
 - The way back is open: the compose file can be set to the old image, that image is still here, and every file the service is
   started with still exists.
