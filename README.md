@@ -1,0 +1,191 @@
+# OwnersUpdate
+
+**Update a Docker Compose service, check it, and roll back by itself when the check fails: the old version and its data too.**
+
+A new version that starts, migrates its database and then fails cannot be repaired by starting the old image again: the data
+has moved on. `ownersupdate` copies the data before the update and puts it back together with the old version.
+
+```console
+$ ownersupdate update app
+app: rolled back (example/app:4.1 -> example/app:5.0)
+  check failed: app-cli selftest: error: table orders has no column total
+  copies: /home/me/.local/state/ownersupdate/shop/app/20261225T231002Z
+$ echo $?
+1
+```
+
+(Example output; the names are invented.)
+
+> **Early version (alpha).** An independent check of 0.1.0 found faults. They are fixed, but those fixes are proven only by our own
+> tests, not by a second independent check. This version has not yet done updates on a live system of ours. Trying an update on a
+> copy of your data first is planned for the next version; today you have to do that yourself.
+
+Python 3.10 or newer on Linux, Docker with Compose v2. No Python dependencies. MIT licensed.
+
+## Limits first
+
+- **The service is down while its data is copied**, and again while it is put back. This is a tool for one machine and a quiet
+  hour, not for updates without downtime.
+- **What was written after the update is not in the restored data.** A failed check puts back the data as it was at the stop.
+  What the new version wrote stays in a second copy.
+- **It is only as good as your check.** "The container runs" says little. Write a check that uses the service.
+- **It needs room**: the copy before the update, a second copy when it fails, and the data once more unpacked. When the room
+  is not there, it refuses before it stops anything.
+- **It is not your backup system.** The copies lie on the same machine.
+- Data in volumes that the compose file names, and in folders of the project. A volume without a name is refused, because Docker
+  may leave it behind on an update. The size of `dumps` is not known beforehand; only `reserve_gb` is checked for them. Network file systems, swarm, Kubernetes and Podman are not supported.
+- What a service changed elsewhere (another service's database, a mail that went out) is not taken back, unless you name that
+  service in `with` or `dumps`.
+- Alpha. Try it on a copy of your project first.
+
+## Install
+
+It is not on PyPI yet. Install it from GitHub:
+
+```
+pip install "git+https://github.com/natthasithp/OwnersUpdate@v0.1.0"
+```
+
+## Use
+
+Say in the compose file what "well" means for each service:
+
+```yaml
+x-ownersupdate:
+  services:
+    app:
+      check: ["app-cli selftest"]    # run inside the new container; must end with 0
+      with: [db]                     # its database: stopped, saved and put back together with it
+      policy: minor                  # the default; a new major needs: all
+
+services:
+  app:
+    image: example/app:4.1
+  db:
+    image: postgres:17
+```
+
+Then:
+
+```
+ownersupdate plan app                          # what would happen; changes nothing
+ownersupdate update app --to example/app:4.2   # update, check, roll back if needed
+ownersupdate update app                        # the image the compose file names now
+ownersupdate list app                          # runs and their copies
+ownersupdate back app --yes                    # version and data as before the last update
+ownersupdate continue app                      # finish a run that was cut off
+ownersupdate keep app                          # after a cut-off or failed run: stay on the new version
+ownersupdate forget app --keep 2               # delete old copies
+```
+
+The image line of the compose file is rewritten to the exact image that runs, tag and digest (`example/app:4.2@sha256:…`), after
+an update and after a roll-back, also without `--to`. A variable in that line is replaced by the plain name. Comments and all
+other lines stay as they are. An image that comes from `extends` or a merged block is refused.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | updated, or nothing to do |
+| 1 | not updated; the old version is running with its data |
+| 2 | refused; nothing was touched |
+| 3 | needs you now: the output says what is left and what to type |
+
+### Settings
+
+Under `services: <name>:`, or under `defaults:` for all.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `check` | none | commands run inside the new container |
+| `check_host` | none | commands run on this machine |
+| `allow_unchecked` | false | a service with data but no health check and no check is refused unless this is true |
+| `with` | none | services whose data belongs to this one |
+| `dumps` | none | `name: {save, check, load}`, for a database that must keep running for others |
+| `skip` | none | container paths that are not data |
+| `binds` | none | folders outside the project folder that may be saved and put back |
+| `neighbours` | project | which other containers must stay well: `project`, `host` or `none` |
+| `health_wait` | 240 | seconds to wait for a healthy container |
+| `steady` | 30 | seconds it must stay well |
+| `stop_wait` | 60 | seconds to wait for a clean stop |
+| `reserve_gb` | 2 | free space that must be left |
+| `policy` | minor | which steps are allowed: `all`, `minor`, `patch`, `none`. A new major needs `all`, and so does a tag without a version, like `latest` |
+| `major_wait_days` | 7 | how old a new major must be (used by the Renovate rules) |
+| `minor_wait_days` | 0 | the same for a new minor |
+| `versions` | none | a Renovate `allowedVersions` value, for the Renovate rules |
+| `withdrawn` | none | versions never to install, for example ones the maker took back |
+
+### From Python
+
+```python
+from ownersupdate import Project, Updater
+
+r = Updater(Project(["compose.yaml"])).update("app", "example/app:4.2")
+print(r.status, r.reason, r.exit_code)
+```
+
+## How the data stays safe
+
+At every moment there is at least one complete copy that was checked.
+
+1. The backup is written, then read back from the disk and compared with the data's own list: every file by content, with owner,
+   rights, times, links and extended attributes. Only then does it count.
+2. A roll-back proves that backup again, before anything is moved.
+3. The present data is saved as well, the same way.
+4. The backup is unpacked **beside** the present data and compared.
+5. Only then are the two swapped, by renaming. The result is compared once more, and only then is the replaced data deleted.
+
+Each step is written down before it is done. A roll-back that is cut off by a full disk, a kill or a power cut has either
+not touched the data yet, or `ownersupdate continue` goes on where it stopped. The tests kill it before every single rename
+and check the data after going on, and after going back.
+
+## Renovate rules from the same policy
+
+Renovate proposes versions; `ownersupdate` installs them. If the two disagree, you get proposals that are refused every night.
+This writes the Renovate settings from the policies in the compose file:
+
+```
+ownersupdate renovate renovate.json --base my-settings.json
+ownersupdate renovate renovate.json --base my-settings.json --check    # in CI: exit code 1 when it is out of date
+```
+
+This part is a convenience. If you have three services, write Renovate's `packageRules` by hand: Renovate can express all of
+it, and `renovate-config-validator` checks the spelling.
+
+## Others, and why this one
+
+If you want something else, one of these may fit better:
+
+- **[Watchtower forks](https://github.com/nicholas-fedor/watchtower)**, **[Tugtainer](https://github.com/Quenary/tugtainer)**:
+  update containers by themselves, no compose file needed.
+- **[Diun](https://github.com/crazy-max/diun)**: tells you about new versions and changes nothing.
+- **[What's Up Docker](https://github.com/getwud/wud)**, **[Komodo](https://github.com/moghtech/komodo)**: a web page for many machines.
+
+`ownersupdate` is **not** the first to put data back. Four others that do, as read in their source code in December 2026. We ran
+none of them:
+
+| | [Belay](https://github.com/joel/belay) (joel) 0.1.1 | [Belay](https://github.com/El-Mundos/belay) (El-Mundos) 0.2.23 | [Parachute](https://github.com/KazzyAPI/parachute) 1.0.0 | [backup-tower](https://github.com/Hudint/backup-tower) | OwnersUpdate |
+|---|---|---|---|---|---|
+| Tries the update on a copy first | yes | not found | not found | not found | no |
+| Looks at the backup before restoring | yes, reads the archive | no, errors of `tar` are ignored | yes, checksum and archive | yes, checksum | yes, every file |
+| Restores by | emptying, then unpacking | emptying, then unpacking | emptying, then unpacking | emptying, then unpacking | unpacking beside the data, comparing, renaming |
+| After a cut-off restore | starts it again by itself | data stays in its backup | has a recovery step | no way to go on found | `continue` |
+
+The two projects called Belay have nothing to do with each other. If you want a service that watches your containers and tries each
+update on a copy, look at joel's. What this one adds: your data is not removed until its replacement is unpacked and compared, and
+what the failed version left is kept.
+
+Tell us if something here is wrong or has changed. For Watchtower, Tugtainer, Diun and What's Up Docker we found no restore of data. We
+did not check the platforms (Portainer, Coolify, Dokploy, CapRover, Arcane, Komodo) properly for it.
+
+So choose this one if a service keeps data you care about, and you want the way back to be tested as hard as the way forward.
+
+## Tests
+
+```
+pip install -e ".[test]"
+pytest                  # without Docker
+OU_DOCKER=1 pytest      # also starts and removes throw-away containers named ou-test-*
+```
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). Security: [SECURITY.md](SECURITY.md).

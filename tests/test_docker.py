@@ -1,0 +1,251 @@
+"""Whole updates on throw-away stacks. The service migrates its data on start, like real programs do, and the old version
+cannot read migrated data: an image-only rollback would leave it broken."""
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+from conftest import NEW, OLD, sh
+
+from ownersupdate import Updater, cli, worker
+
+pytestmark = pytest.mark.docker
+
+APP = """
+new=$(grep -c "%s" /etc/alpine-release)
+if [ $new = 1 ]; then echo "format 2" > /data/format; rm -f /data/only-old; echo written-by-new >> /data/log
+else grep -q "format 1" /data/format 2>/dev/null || [ ! -e /data/format ] || { echo cannot read; exit 1; }
+     echo "format 1" > /data/format; [ -e /data/log ] || { echo first > /data/log; echo x > /data/only-old; }; fi
+trap 'exit 0' TERM; touch /tmp/ready; while :; do sleep 0.2; done
+""" % NEW.split(":")[1]
+HEALTH = {"test": ["CMD", "test", "-e", "/tmp/ready"], "interval": "1s", "timeout": "2s", "retries": 3, "start_interval": "1s",
+          "start_period": "10s"}
+
+
+def app(image=OLD, **kw):
+    return dict({"image": image, "command": ["sh", "-c", APP], "volumes": ["data:/data"], "healthcheck": HEALTH,
+                 "restart": "always"}, **kw)
+
+
+def ready(stack, **settings):
+    stack.write({"app": app(), "other": {"image": OLD, "command": ["sleep", "10000"]}}, {"app": settings})
+    stack.up()
+    return stack.updater()
+
+
+def is_old(stack):
+    return stack.run("app", "cat /data/format /data/log /data/only-old").split("\n") == ["format 1", "first", "x"]
+
+
+def test_update_that_works(stack):
+    up = ready(stack)
+    r = up.update("app", NEW)
+    assert (r.status, r.exit_code) == ("updated", 0), r
+    assert stack.run("app", "cat /data/format") == "format 2"
+    text = stack.file.read_text()
+    assert "image: %s@sha256:" % NEW in text and text.count("# a comment that stays") == 2 and "image: %s\n" % OLD in text
+    assert up.p.container("app")["HostConfig"]["RestartPolicy"]["Name"] == "always"
+    assert up.update("app").status == "nothing to do"
+    r = up.back("app")                                       # a day later: back all the same
+    assert r.status == "rolled back" and is_old(stack), r
+
+
+def test_failed_check_brings_version_and_data_back(stack):
+    up = ready(stack, check=["! grep -q written-by-new /data/log"])
+    r = up.update("app", NEW)
+    assert (r.status, r.exit_code) == ("rolled back", 1) and "check failed" in r.reason, r
+    assert is_old(stack)
+    assert "image: %s@sha256:" % OLD in stack.file.read_text()
+    assert worker.verify(r.folder, "saved-1")["entries"] == 3        # what the new version had made of it is kept
+    assert up.update("app", OLD).status == "nothing to do"
+
+
+def test_new_version_that_never_starts(stack):
+    up = ready(stack)
+    stack.file.write_text(stack.file.read_text().replace("touch /tmp/ready", "[ $$new = 1 ] || touch /tmp/ready"))
+    stack.up()
+    r = up.__class__(stack.updater().p, str(stack.state)).update("app", NEW)
+    assert r.status == "rolled back" and "did not start" in r.reason and is_old(stack), r
+
+
+def test_the_database_of_a_service_goes_back_with_it(stack):
+    db = {"image": OLD, "command": ["sleep", "10000"], "volumes": ["data:/data"], "init": True}
+    code = "grep -q '%s' /etc/alpine-release && echo migrated > /shared/schema; sleep 10000" % NEW.split(":")[1]
+    stack.write({"db": db, "app": {"image": OLD, "command": ["sh", "-c", code], "init": True, "volumes": ["data:/shared"]}},
+                {"app": {"with": ["db"], "check": ["test ! -e /shared/schema"]}})
+    stack.up()
+    r = stack.updater().update("app", NEW)
+    assert r.status == "rolled back", r
+    assert stack.run("db", "ls /data") == ""
+    stack.write({"db": db, "app": {"image": OLD, "command": ["sh", "-c", code], "init": True, "volumes": ["data:/shared"]}},
+                {"app": {"check": ["true"]}})
+    assert "also writes to" in stack.updater().update("app", NEW).reason
+
+
+def test_dumps_of_a_database_that_keeps_running(stack):
+    d = stack.dir / "db.txt"
+    d.write_text("one\n")
+    stack.write({"app": {"image": OLD, "command": ["sleep", "10000"], "init": True}},
+                {"app": {"check_host": ["echo two >> %s; false" % d],
+                         "dumps": {"db": {"save": "cat %s" % d, "check": "grep -q one", "load": "cat > %s" % d}}}}, ())
+    stack.up()
+    r = stack.updater().update("app", NEW)
+    assert r.status == "needs you", r                        # the check also fails for the old version, and says so
+    assert (stack.state / stack.name / "app" / os.path.basename(r.folder) / "db.failed.dump").read_text() == "one\ntwo\n"
+
+
+# ---------------------------------------------------------------- refused before anything is touched
+def test_refusals(stack, tmp_path):
+    up = ready(stack)
+    before = up.p.container("app")["Id"]
+
+    def why(to=NEW, **kw):
+        stack.write({"app": app(), "other": {"image": OLD, "command": ["sleep", "10000"]}}, {"app": kw})
+        r = stack.updater().update("app", to)
+        assert r.status == "refused", r
+        return r.reason
+    assert "policy patch does not allow" in why(policy="patch")
+    assert "withdrawn" in why(withdrawn=[NEW.split(":")[1]])
+    assert "another image" in why("busybox:1")
+    assert "not enough room" in why(reserve_gb=10 ** 6)
+    assert "cannot pull" in why("alpine:3.99.99")
+    assert "unknown setting" in why(skips=[])
+    why("busybox:1")                                             # the settings are in order again
+    stack.file.write_text(stack.file.read_text().replace("restart:", "environment: {A: '1'}\n    restart:"))
+    assert "environment A" in stack.updater().update("app", NEW).reason
+    stack.file.write_text(stack.file.read_text().replace("data:/data", "/etc:/data"))
+    assert "volume /data" in stack.updater().update("app", NEW).reason
+    with up.lock():
+        assert "another ownersupdate" in why()
+    assert up.p.container("app")["Id"] == before and is_old(stack)
+    assert not os.path.isdir(stack.state / stack.name) or not up.runs("app")
+
+
+def test_folders_outside_the_project_are_refused_and_inside_go_back(stack):
+    (stack.dir / "mine").mkdir()
+    a = app(volumes=["./mine:/data"])
+    stack.write({"app": a}, {"app": {"check": ["false"]}})
+    stack.up()
+    r = stack.updater().update("app", NEW)
+    assert r.status == "needs you" and "old version and data are back" in r.reason, r
+    assert is_old(stack)
+
+
+# ---------------------------------------------------------------- planted faults in the running tool
+def test_broken_archive_is_noticed_before_the_data_is_touched(stack, monkeypatch):
+    up = ready(stack, check=["! grep -q written-by-new /data/log"])
+    real = up._up_and_check
+
+    def spoil(run):
+        out = real(run)
+        path = os.path.join(run["folder"], "before.tgz")
+        raw = bytearray(open(path, "rb").read())
+        if raw[60] != 0xAA:
+            raw[60] = 0xAA
+            open(path, "wb").write(raw)
+        return out
+    monkeypatch.setattr(up, "_up_and_check", spoil)
+    good = {}
+    monkeypatch.setattr(up, "_stopped", lambda run, f=up._stopped: (f(run), good.setdefault("n", 0)))
+    r = up.update("app", NEW)
+    assert r.status == "needs you" and "backup before" in r.reason and "Nothing is lost" in r.reason, r
+    assert sh("docker", "run", "--rm", "-v", stack.name + "_data:/d", OLD, "cat", "/d/format").stdout == "format 2\n"
+    r = stack.updater().keep("app")                          # the check says no to the new version, the data is still its own
+    assert r.status == "needs you" and stack.run("app", "cat /data/format") == "format 2", r
+
+
+def killed(stack, where, sig, *cmd):
+    """the real command line, cut off when run.json reaches a phase; then its helper is killed as well"""
+    p = subprocess.Popen([sys.executable, "-m", "ownersupdate", "-f", str(stack.file), "--state", str(stack.state), *cmd],
+                         stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, start_new_session=True)
+    for line in p.stderr:
+        if line.strip().endswith(where):
+            break
+    else:
+        raise AssertionError("never reached " + where)
+    if where == "rolling back":
+        end = time.monotonic() + 40
+        box = "ownersupdate-%s-app" % stack.name
+        while sh("docker", "container", "inspect", box).returncode and time.monotonic() < end:
+            time.sleep(0.02)
+        p.send_signal(sig)
+        sh("docker", "kill", box)
+    else:
+        p.send_signal(sig)
+    p.wait(60)
+    p.stderr.close()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM])
+@pytest.mark.parametrize("where, verb, want", [
+    ("stopping", "resume", "aborted"), ("rolling back", "resume", "rolled back"), ("switching", "back", "rolled back"),
+    ("switching", "keep", "needs you"), ("rolling back", "keep", "needs you")])
+def test_killed_and_continued(stack, where, verb, want, sig):
+    up = ready(stack, check=["! grep -q written-by-new /data/log"])
+    killed(stack, where, sig, "update", "app", "--to", NEW)
+    assert "unfinished" in stack.updater().update("app", NEW).reason
+    if where == "switching":
+        assert "keep" in stack.updater().resume("app").reason
+    r = getattr(stack.updater(), verb)("app")
+    assert r.status == want, r
+    if want == "needs you":                                  # kept: the new version with its own data
+        assert stack.run("app", "cat /data/format") == "format 2"
+        r = stack.updater().back("app")
+        assert r.status == "rolled back", r
+    assert is_old(stack)
+    assert up.p.container("app")["HostConfig"]["RestartPolicy"]["Name"] == "always"
+    assert sh("docker", "run", "--rm", "-v", stack.name + "_data:/d", OLD, "ls", "-A", "/d").stdout.split() == [
+        "format", "log", "only-old"]
+
+
+def test_cut_off_after_the_swap_and_then_the_other_way(stack, monkeypatch):
+    """`back` was killed after its restore was complete and before that was noted"""
+    up = ready(stack)
+    assert up.update("app", NEW).status == "updated"
+    real = up._helper
+
+    def cut(run, what, *a):
+        real(run, what, *a)
+        if what == "restore":
+            raise KeyboardInterrupt
+    monkeypatch.setattr(up, "_helper", cut)
+    with pytest.raises(KeyboardInterrupt):
+        up.back("app")
+    r = stack.updater().keep("app")
+    assert r.status == "updated" and stack.run("app", "cat /data/format") == "format 2", r
+
+
+@pytest.mark.parametrize("how", ["merged", "extends"])
+def test_an_image_line_that_cannot_be_changed_is_refused_first(stack, how):
+    up = ready(stack)
+    text = stack.file.read_text()
+    line = "    image: %s\n" % OLD
+    if how == "merged":
+        text = text.replace("services:", "x-base: &base {image: '%s'}\nservices:" % OLD, 1).replace(line, "    <<: *base\n", 1)
+    else:
+        (stack.dir / "base.yaml").write_text("services: {b: {image: '%s'}}\n" % OLD)
+        text = text.replace(line, "    extends: {file: base.yaml, service: b}\n", 1)
+    stack.file.write_text(text)
+    before = up.p.container("app")["Id"]
+    r = stack.updater().update("app", NEW)
+    assert r.status == "refused" and "image line" in r.reason and stack.file.read_text() == text, r
+    assert up.p.container("app")["Id"] == before and is_old(stack)
+
+
+def test_a_volume_without_a_name_is_refused(stack):
+    stack.write({"app": app(volumes=["/data"])})
+    stack.up()
+    r = stack.updater().update("app", NEW)
+    assert r.status == "refused" and "no name" in r.reason and is_old(stack), r
+
+
+def test_two_state_folders_do_not_run_at_once_and_no_docker_is_a_refusal(stack, tmp_path, monkeypatch):
+    up = ready(stack)
+    other = Updater(up.p, str(tmp_path / "elsewhere"))
+    with up.lock():
+        assert "another ownersupdate" in other.update("app", NEW).reason
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent.sock")
+    assert up.update("app", NEW).exit_code == 2
+    assert cli.main(["-f", str(stack.file), "--state", str(stack.state), "plan", "app"]) == 2

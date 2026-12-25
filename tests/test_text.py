@@ -1,0 +1,142 @@
+"""The parts that need no container: image lines, policies, Renovate rules, the command line."""
+import json
+import subprocess
+
+import pytest
+
+from ownersupdate import cli, project, renovate
+from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref
+
+
+def s(**kw):
+    return dict(DEFAULTS, **dict({"policy": "all"}, **kw))
+
+
+@pytest.mark.parametrize("ref, want", [
+    ("nginx", ("nginx", None, None)), ("nginx:1.27", ("nginx", "1.27", None)), ("a.b:5000/x/y", ("a.b:5000/x/y", None, None)),
+    ("a.b:5000/x:1@sha256:ab", ("a.b:5000/x", "1", "sha256:ab"))])
+def test_split_ref(ref, want):
+    assert split_ref(ref) == want
+
+
+def test_short_names():
+    assert full("nginx") == full("docker.io/library/nginx") and full("a/b") == "docker.io/a/b" and full("ghcr.io/a/b") == "ghcr.io/a/b"
+
+
+@pytest.mark.parametrize("policy, old, new, ok", [
+    ("all", "1.2", "2.0", True), ("all", "latest", "latest", True), ("all", "2.0", "1.9", False), ("all", "17", "17.2", True),
+    ("minor", "17.2", "17.9", True), ("minor", "17.2", "18.0", False), ("minor", "latest", "latest", False),
+    ("patch", "v1.2.3", "v1.2.4", True), ("patch", "1.2.3", "1.3.0", False), ("patch", "17", "17", False),
+    ("patch", "8.6-alpine", "8.6.2-alpine", True), ("none", "1", "2", False)])
+def test_policy(policy, old, new, ok):
+    assert (policy_refusal(s(policy=policy), old, new) is None) == ok
+
+
+def test_a_new_major_must_be_asked_for():
+    assert "does not allow" in policy_refusal(dict(DEFAULTS), "17.2", "18.0")
+    assert "name the version" in policy_refusal(dict(DEFAULTS), "latest", "latest")
+    assert policy_refusal(dict(DEFAULTS), "17.2", "17.3") is None
+
+
+def test_withdrawn():
+    w = s(withdrawn=["1.3.1"])
+    assert policy_refusal(w, "1.3.0", "v1.3.1") and policy_refusal(w, "1.3.0", "1.3.1-alpine") and not policy_refusal(w, "1.3.0", "1.3.10")
+
+
+COMPOSE = """x-image: &x
+  image: no
+services:
+    # image: comment
+    web-2:
+        image: "a:1"
+    web:
+        depends_on:
+            db: {condition: service_started}
+        labels:
+            image: label
+        image: 'a:1'   # why
+        volumes: []
+    db:
+        image: b:1\r
+volumes:
+  web:
+    image: no
+"""
+
+
+def test_only_the_right_line_changes():
+    out = _replace_image(COMPOSE, "web", "a:2@sha256:c")
+    assert out == COMPOSE.replace("'a:1'   # why", "'a:2@sha256:c'   # why")
+    assert _replace_image(COMPOSE, "db", "b:2") == COMPOSE.replace("image: b:1\r", "image: b:2\r")
+    assert _replace_image(COMPOSE, "nothing", "x") is None and _replace_image("a: 1\n", "web", "x") is None
+
+
+# ---------------------------------------------------------------- Renovate
+def by_text(rules):
+    return {r["description"]: r for r in rules}
+
+
+def test_rules():
+    r = by_text(renovate.rules([
+        ("web", "nginx:1", s()), ("db", "postgres:17.2@sha256:a", s(policy="patch")), ("cache", "redis:8.6", s(policy="minor")),
+        ("mail", "m:1.2", s(withdrawn=["1.3.0", "1.3.1"])), ("git", "g:15", s(versions="/^(11|15)\\./")), ("off", "o:1", s(policy="none"))]))
+    assert r["ownersupdate: only images with a policy are updated"]["enabled"] is False
+    assert r["web: a new major waits 7 days"]["minimumReleaseAge"] == "7 days"
+    assert r["db: no major or minor"] == {"description": "db: no major or minor", "matchManagers": ["docker-compose"],
+                                          "matchDepNames": ["postgres"], "matchUpdateTypes": ["major", "minor"], "enabled": False}
+    assert r["cache: no major"]["matchUpdateTypes"] == ["major"]
+    assert r["mail: withdrawn versions"]["allowedVersions"] == "!/^v?(1\\.3\\.0|1\\.3\\.1)(-|$)/"
+    assert r["git: allowed versions"]["allowedVersions"] == "/^(11|15)\\./"
+    assert not any("off" in d for d in r)
+
+
+def test_the_stricter_policy_wins_for_one_image():
+    r = by_text(renovate.rules([("a", "x:1.1", s()), ("b", "x:1.2", s(policy="patch"))]))
+    assert "a, b: patch" in r and "a, b: a new major waits 7 days" not in r
+    with pytest.raises(Refused):
+        renovate.rules([("a", "x:1", s(versions="/1/")), ("b", "x:1", s(versions="/2/"))])
+    with pytest.raises(Refused):
+        renovate.rules([("a", "x:1", s(versions="/1/", withdrawn=["1"]))])
+
+
+def test_renovate_command(tmp_path, monkeypatch, capsys):
+    class Fake:
+        def __init__(self, *_a):
+            self.managed, self.service, self.settings = lambda: ["web"], lambda n: {"image": "nginx:1"}, lambda n: s()
+    monkeypatch.setattr(cli, "Project", Fake)
+    base, out = tmp_path / "base.json", tmp_path / "renovate.json"
+    base.write_text('{"labels": ["x"], "packageRules": [{"description": "mine"}]}')
+    args = ["-f", "c.yaml", "renovate", str(out), "--base", str(base)]
+    assert cli.main(args + ["--check"]) == 1 and not out.exists()
+    assert cli.main(args) == 0 and cli.main(args + ["--check"]) == 0
+    got = json.loads(out.read_text())
+    assert got["labels"] == ["x"] and got["packageRules"][-1] == {"description": "mine"}
+    out.write_text(out.read_text().replace("7 days", "0 days"))
+    assert cli.main(args + ["--check"]) == 1
+
+
+def test_going_back_needs_a_yes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "Project", lambda *a: None)
+    monkeypatch.setattr(cli, "Updater", lambda *a, **k: None)
+    assert cli.main(["back", "web"]) == 2
+    assert "--yes" in capsys.readouterr().out
+
+
+def test_a_new_minor_can_wait_too():
+    r = by_text(renovate.rules([("db", "postgres:17", s(minor_wait_days=5)), ("c", "redis:8", s(policy="patch", minor_wait_days=5))]))
+    assert r["db: a new minor waits 5 days"]["matchUpdateTypes"] == ["minor"] and "db: a new major waits 7 days" in r
+    assert "c: a new minor waits 5 days" not in r
+
+
+def test_a_container_that_ends_while_we_look_is_no_error(monkeypatch):
+    def answer(err, code=1):
+        def sh(cmd, **kw):
+            if cmd[1] == "ps":
+                return subprocess.CompletedProcess(cmd, 0, "a b\n", "")
+            return subprocess.CompletedProcess(cmd, code, '[{"Id": "a"}]', err)
+        monkeypatch.setattr(project, "sh", sh)
+        return project.running()
+    assert answer("Error: No such object: b\n") == [{"Id": "a"}] == answer("", 0)
+    for err in ("", "Cannot connect to the Docker daemon", "Error: No such object: b\npermission denied"):
+        with pytest.raises(RuntimeError):
+            answer(err)

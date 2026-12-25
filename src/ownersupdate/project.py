@@ -1,0 +1,267 @@
+"""What Docker and the compose files say. Nothing here changes a container or its data."""
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+DEFAULTS = {
+    "check": [],             # shell commands run inside the new container; each must end with 0
+    "check_host": [],        # shell commands run on this machine
+    "allow_unchecked": False,  # a service with data but no health check and no check is refused unless this is true
+    "with": [],              # services whose data belongs to this one (its database): stopped, saved and put back together
+    "skip": [],              # container paths that are not data, never saved and never put back
+    "binds": [],             # host folders outside the project folder that may be saved and put back
+    "dumps": {},             # name -> {"save": cmd, "check": cmd, "load": cmd}, for a database that must keep running
+    "neighbours": "project",  # which other containers must stay well: "project", "host" or "none"
+    "health_wait": 240, "steady": 30, "stop_wait": 60, "reserve_gb": 2,
+    "policy": "minor", "major_wait_days": 7, "minor_wait_days": 0, "versions": None, "withdrawn": [],
+}
+POLICIES = ("all", "minor", "patch", "none")
+NEVER = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/mnt", "/media", "/opt", "/proc", "/root", "/run", "/sbin",
+         "/srv", "/sys", "/tmp", "/usr", "/var", "/var/lib", "/var/lib/docker", "/var/run", "/var/log")
+
+
+class Refused(Exception):
+    """Not started, or stopped before anything was changed."""
+
+
+def sh(args, timeout=900, **kw):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kw)
+    except FileNotFoundError as e:
+        raise Refused("%s is not installed" % args[0]) from e
+    except subprocess.TimeoutExpired as e:
+        return subprocess.CompletedProcess(args, 124, "", "no answer within %s s" % e.timeout)
+
+
+def tail(r):
+    return (r.stderr or r.stdout or "exit code %s" % r.returncode).strip()[-400:]
+
+
+def docker(*args, **kw):
+    r = sh(["docker", *args], **kw)
+    if r.returncode:
+        raise RuntimeError("docker %s: %s" % (args[0], tail(r)))
+    return r.stdout.strip()
+
+
+def inspect(*names):
+    return json.loads(docker("inspect", *names)) if names else []
+
+
+def running():
+    """every running container; one that ends between the list and the look is left out"""
+    names = docker("ps", "-q").split()
+    if not names:
+        return []
+    r = sh(["docker", "inspect", *names])
+    lines = [line for line in r.stderr.splitlines() if line.strip()]
+    if r.returncode and not (lines and all("no such object" in line.lower() for line in lines)):
+        raise RuntimeError("docker inspect: %s" % tail(r))
+    return json.loads(r.stdout)
+
+
+def split_ref(ref):
+    """'repo:tag@sha256:x' -> (repo, tag or None, digest or None)"""
+    ref, _, digest = ref.partition("@")
+    if ":" in ref.rsplit("/", 1)[-1]:
+        repo, _, tag = ref.rpartition(":")
+        return repo, tag, digest or None
+    return ref, None, digest or None
+
+
+def full(repo):
+    """the name Docker Hub short names stand for"""
+    first = repo.split("/")[0]
+    if "/" not in repo:
+        return "docker.io/library/" + repo
+    return repo if "." in first or ":" in first or first == "localhost" else "docker.io/" + repo
+
+
+def numbers(tag):
+    m = re.match(r"^[vV]?(\d+(?:\.\d+)*)", tag or "")
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def policy_refusal(settings, old_tag, new_tag):
+    """why the policy does not allow this step, or None"""
+    pol = settings["policy"]
+    if pol == "none":
+        return "policy none: this service is not updated"
+    if new_tag and any(new_tag.lstrip("vV") == w or new_tag.lstrip("vV").startswith(w + "-") for w in settings["withdrawn"]):
+        return "%s is on the withdrawn list" % new_tag
+    a, b = numbers(old_tag), numbers(new_tag)
+    if a and b and b[:len(a)] < a[:len(b)]:
+        return "%s is older than %s" % (new_tag, old_tag)
+    keep = {"all": 0, "minor": 1, "patch": 2}[pol]
+    if keep and not (a and b and len(a) >= keep and len(b) >= keep):
+        return "policy %s needs tags that name the version (at least %s), not %s -> %s" % (
+            pol, "17" if keep == 1 else "17.2", old_tag, new_tag)
+    if keep and a[:keep] != b[:keep]:
+        return "policy %s does not allow %s -> %s" % (pol, old_tag, new_tag)
+    return None
+
+
+class Project:
+    """one compose project, as `docker compose` itself reads it"""
+
+    def __init__(self, files=(), env_files=(), name=None, settings=None):
+        self.files = [os.path.realpath(f) for f in files] or [self._default_file()]
+        self.env_files, self.name = [os.path.abspath(e) for e in env_files], name
+        self.config = self.read()
+        self.name = self.name or self.config["name"]
+        self._settings = settings if settings is not None else self.config.get("x-ownersupdate") or {}
+
+    @staticmethod
+    def _default_file():
+        for f in ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"):
+            if os.path.exists(f):
+                return os.path.realpath(f)
+        raise Refused("no compose file here; name it with -f")
+
+    def compose(self, *args, files=None, timeout=900):
+        cmd = ["docker", "compose"] + (["-p", self.name] if self.name else [])
+        cmd += ["--project-directory", os.path.dirname(self.files[0])]
+        for f in files or self.files:
+            cmd += ["-f", f]
+        for e in self.env_files:
+            cmd += ["--env-file", e]
+        return sh(cmd + list(args), timeout=timeout)
+
+    def read(self, files=None):
+        r = self.compose("--profile", "*", "config", "--format", "json", files=files)
+        if r.returncode:
+            raise Refused("docker compose cannot read the files: %s" % tail(r))
+        return json.loads(r.stdout)
+
+    def settings(self, service):
+        s = self._settings
+        odd = set(s) - {"defaults", "services"}
+        mine = (s.get("services") or {}).get(service) or {}
+        out = dict(DEFAULTS, **(s.get("defaults") or {}))
+        out.update(mine)
+        odd |= set(out) - set(DEFAULTS)
+        if odd:
+            raise Refused("unknown setting: %s" % ", ".join(sorted(odd)))
+        for k, d in DEFAULTS.items():
+            if d is not None and (not isinstance(out[k], type(d)) or (type(d) is int and isinstance(out[k], bool))):
+                raise Refused("setting %s of %s must be a %s" % (k, service, type(d).__name__))
+        if out["policy"] not in POLICIES or out["neighbours"] not in ("project", "host", "none"):
+            raise Refused("setting policy or neighbours of %s has an unknown value" % service)
+        for n, d in out["dumps"].items():
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", n) or set(d) != {"save", "check", "load"}:
+                raise Refused("dump %s of %s needs save, check and load" % (n, service))
+        return out
+
+    def managed(self):
+        return sorted((self._settings.get("services") or {}))
+
+    def service(self, name):
+        if name not in self.config["services"]:
+            raise Refused("no service %s in %s" % (name, ", ".join(self.files)))
+        return self.config["services"][name]
+
+    def containers(self, service):
+        ids = docker("ps", "-aq", "--filter", "label=com.docker.compose.project=" + self.name,
+                     "--filter", "label=com.docker.compose.service=" + service,
+                     "--filter", "label=com.docker.compose.oneoff=False").split()
+        return inspect(*ids)
+
+    def container(self, service):
+        found = self.containers(service)
+        if len(found) != 1:
+            raise Refused("service %s has %d containers; exactly one is supported" % (service, len(found)))
+        return found[0]
+
+    # ------------------------------------------------------------ the image line
+    def set_image(self, service, ref, write=True):
+        """Change the image line of one service, and nothing else: compose must read the same settings before and after.
+        write=False only finds out whether that can be done."""
+        before = self.read()
+        if before["services"][service]["image"] == ref:
+            return
+        want = copy.deepcopy(before)
+        want["services"][service]["image"] = ref
+        for path in reversed(self.files):
+            with open(path, encoding="utf-8", newline="") as fh:
+                text = fh.read()
+            new = _replace_image(text, service, ref)
+            if new is None:
+                continue
+            fd, tmp = tempfile.mkstemp(prefix=".ownersupdate-", suffix=".yaml", dir=os.path.dirname(path))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(new)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                shutil.copystat(path, tmp)
+                st = os.stat(path)
+                if st.st_uid != os.geteuid() or st.st_gid != os.getegid():
+                    os.chown(tmp, st.st_uid, st.st_gid)
+                if self.read([tmp if f == path else f for f in self.files]) == want:
+                    if not write:
+                        return
+                    os.replace(tmp, path)
+                    self.config = want
+                    return
+            except OSError as e:
+                raise Refused("cannot write %s: %s" % (path, e)) from e
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+        raise Refused("the image line of %s cannot be changed safely: write it out as `image: name:tag` in the service "
+                      "itself, not in something it extends or merges" % service)
+
+    # ------------------------------------------------------------ comparing file and container
+    def drift(self, service, container):
+        """names of settings that recreating the container would change besides the image"""
+        have = dict(e.split("=", 1) for e in container["Config"].get("Env") or [] if "=" in e)
+        cfg = self.service(service)
+        out = ["environment %s" % k for k, v in (cfg.get("environment") or {}).items() if have.get(k) != (v or "").replace("$$", "$")]
+        vols = self.config.get("volumes") or {}
+        mounts = {m["Destination"].rstrip("/") or "/": m for m in container.get("Mounts") or []}
+        for v in cfg.get("volumes") or []:
+            if v["type"] not in ("volume", "bind"):
+                continue
+            m = mounts.get(v["target"].rstrip("/") or "/")
+            src = v.get("source")
+            if m and v["type"] == "volume" and src:
+                src = (vols.get(src) or {}).get("name", src)
+                same = m.get("Name") == src
+            else:
+                same = m and (not src or os.path.realpath(m["Source"]) == os.path.realpath(src))
+            if not same:
+                out.append("volume %s" % v["target"])
+        return out
+
+
+def _replace_image(text, service, ref):
+    """the text with the image line of the service replaced, or None; set_image() then checks the result with compose"""
+    lines = text.splitlines(keepends=True)
+    in_services = in_service = False
+    level = inner = None                                     # indent of the service names, and of the keys inside
+    for i, whole in enumerate(lines):
+        line = whole.rstrip("\r\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        ind = len(line) - len(line.lstrip())
+        if ind == 0:
+            in_services, in_service = bool(re.match(r"^services:\s*(#.*)?$", line)), False
+            continue
+        if not in_services:
+            continue
+        level = level or ind
+        if ind <= level:
+            in_service = bool(re.match(r"""^\s+(["']?)%s\1:\s*(#.*)?$""" % re.escape(service), line))
+            inner = None
+            continue
+        if in_service:
+            inner = inner or ind
+            m = re.match(r"""^(\s+image:\s*)(["']?)([^\s"'#]+)\2(\s.*)?$""", line)
+            if m and ind == inner:
+                lines[i] = m.group(1) + m.group(2) + ref + m.group(2) + (m.group(4) or "") + whole[len(line):]
+                return "".join(lines)
+    return None
