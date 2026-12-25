@@ -81,6 +81,9 @@ def _now():
 
 
 class Updater:
+    only = None              # in a copy: the volumes that hold data; the others are empty stand-ins
+    marked = None            # in a drill: the volumes the failed version left something in
+
     def __init__(self, project, state=None, log=lambda text: None):
         self.p, self.log = project, log
         self.state = os.path.realpath(state or state_dir())
@@ -209,6 +212,8 @@ class Updater:
             for m in c["Mounts"]:
                 dst, src = m["Destination"], m.get("Source") or ""
                 if not m.get("RW") or dst in s["skip"] or m["Type"] == "tmpfs":
+                    continue
+                if self.only is not None and m.get("Name") not in self.only:
                     continue
                 if m["Type"] == "volume":
                     if m["Name"] not in named:
@@ -520,11 +525,12 @@ class Updater:
         try:
             self.p.set_image(service, run["new"])
             bad = self._up_and_check(run) or self._fallen(run)
-            if drill and not bad:
-                copies.plant(run["mounts"])
-                bad = DRILL
         except (Broken, RuntimeError, Refused, OSError) as e:
             bad = str(e)
+        if drill:                                            # also when the new version failed by itself
+            copies.plant(run["mounts"])
+            self.marked = {m["source"] for m in run["mounts"]}
+            bad = bad or DRILL
         if not bad:
             self._save(run, phase="ok")
             return self._result(run, "updated")
@@ -619,7 +625,8 @@ class Updater:
         """remove the copy of the service and of its data; what is in the way, or None"""
         try:
             copies.sweep(run)
-            shutil.rmtree(os.path.join(run["folder"], "copy"), ignore_errors=True)
+            if os.path.isdir(os.path.join(run["folder"], "copy")):
+                shutil.rmtree(os.path.join(run["folder"], "copy"))
             self._drop_before(run)
         except (RuntimeError, OSError) as e:
             return str(e)

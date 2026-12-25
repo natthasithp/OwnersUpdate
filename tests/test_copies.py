@@ -1,6 +1,7 @@
 """Trial and drill on real throw-away stacks: the copy tells the truth, has no way out, and leaves nothing behind."""
 import os
 import signal
+import socket
 
 import pytest
 from conftest import NEW, OLD, sh
@@ -210,3 +211,54 @@ def test_the_way_back_must_be_open_before_the_stop(stack, monkeypatch):
                         if "{{.Id}}" in cmd else real(cmd, **kw))
     r = up.update("app", NEW)
     assert r.status == "refused" and "old image" in r.reason and started(up, "app") == before, r
+
+
+def test_a_drill_covers_data_that_shares_its_path_with_something_else(stack):
+    """app has an unrelated volume at /data, where its database keeps its data"""
+    box = {"image": OLD, "command": ["sleep", "10000"], "init": True}
+    stack.write({"db": dict(box, volumes=["data:/data"]), "app": dict(box, volumes=["shared:/data:ro"])},
+                {"app": {"with": ["db"], "check": ["true"]}}, ("data", "shared"))
+    stack.up()
+    stack.run("db", "echo precious > /data/log")
+    up, seen, real = stack.updater(), [], copies.plant
+    copies.plant = lambda mounts: seen.append([m["source"] for m in mounts]) or real(mounts)
+    try:
+        r = up.drill("app")
+    finally:
+        copies.plant = real
+    assert r.status == "passed" and len(seen) == 1 and len(seen[0]) == 1 and not left(stack), (r, seen)
+    assert stack.run("db", "cat /data/log") == "precious" and "ownersupdate-drill" not in stack.run("db", "ls /data")
+
+
+def test_a_drill_that_left_data_out_does_not_pass(stack, monkeypatch):
+    up, real = ready(stack), copies.build
+
+    def one_more(*args):
+        copy, mine = real(*args)
+        copy.only = copy.only | {"forgotten"}
+        return copy, mine
+    monkeypatch.setattr(copies, "build", one_more)
+    r = up.drill("app")
+    assert r.status == "failed" and "forgotten was never changed" in r.reason and not left(stack), r
+
+
+def test_a_socket_in_a_read_only_folder_is_a_way_out(stack):
+    ipc = stack.dir / "ipc" / "deep"
+    ipc.mkdir(parents=True)
+    with socket.socket(socket.AF_UNIX) as s:
+        here = os.getcwd()
+        os.chdir(ipc)                                        # the name of a socket has room for about 100 letters
+        try:
+            s.bind("s.sock")
+        finally:
+            os.chdir(here)
+    mine = app()
+    mine["volumes"] = mine["volumes"] + ["./ipc:/ipc:ro"]
+    stack.write({"app": mine}, {"app": {"check": ["true"]}})
+    stack.up()
+    up = stack.updater()
+    before = started(up, "app")
+    for r in (up.trial("app", NEW), up.drill("app")):
+        assert r.status == "refused" and "deep/s.sock" in r.reason and started(up, "app") == before, r
+    stack.write({"app": mine}, {"app": {"check": ["test -z \"$$(ls /ipc)\""], "skip": ["/ipc"]}})
+    assert stack.updater().trial("app", NEW).status == "passed" and not left(stack)

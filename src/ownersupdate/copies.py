@@ -24,6 +24,20 @@ CAPS = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_RAWIO", "SYS_BOOT", "SYS_TIME", "
 CONTROL = ("/run/docker.sock", "/var/run/docker.sock", "/run/containerd", "/run/podman", "/run/systemd", "/run/dbus")
 
 
+DOOR = """import os, stat, sys
+def stop(e):
+    raise e
+for d, dirs, files in os.walk('/v', onerror=stop):
+    for f in files:
+        try:
+            mode = os.lstat(os.path.join(d, f)).st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
+            sys.exit(print(ascii(os.path.join(d, f)[3:])))
+"""
+
+
 def docker_root():
     """the folder Docker keeps images and volumes in, or the nearest one above it that can be looked at"""
     path = docker("info", "--format", "{{.DockerRootDir}}")
@@ -125,6 +139,13 @@ def _mount(p, run, v, no):
         no("it sees the folder %s of this machine" % real)
     if stat.S_ISDIR(mode) and not v.get("read_only"):
         return empty                                         # in `skip`: said not to be data
+    if stat.S_ISDIR(mode):
+        if v["target"] in p.settings(run["service"])["skip"]:
+            return empty
+        door = _door(real)
+        if door:
+            no("the folder %s holds a socket or a pipe (%s), and mounting it read-only does not close that; list %s in `skip` if the "
+               "copy can do with an empty folder there" % (src, door, v["target"]))
     return {"type": "bind", "source": real, "target": v["target"], "read_only": True}
 
 
@@ -159,12 +180,12 @@ def build(up, run, source, image):
     path = os.path.join(folder, "compose.yaml")
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")                    # may hold passwords from the environment: readable by nobody else
-    mine = dict(s, check_host=[], dumps={}, neighbours="none", trial=False, allow_unchecked=True, skip=s["skip"] + [
-        v["target"] for n in [run["service"]] + run["with"] for v in services[n]["volumes"] if not v.get("source")])
+    mine = dict(s, check_host=[], dumps={}, neighbours="none", trial=False, allow_unchecked=True)
     if s["check_host"]:
         up.log("%s: check_host is left out, on this machine it would look at the real service" % run["service"])
     copy = Updater(Project([path], name=name, settings={"services": {run["service"]: mine}}), os.path.join(folder, "state"),
                    log=lambda text: up.log("copy of " + text))
+    copy.only = {m["source"] for m in mounts}                # the other volumes of the copy are empty stand-ins
     if others:
         r = copy.p.compose("up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", str(s["health_wait"]),
                            *others, timeout=s["health_wait"] + 300)
@@ -188,10 +209,24 @@ def drill(up, run, source):
     r = copy._locked(run["service"], lambda: copy._update(run["service"], run["new"], trial=False, drill=True))
     if r.status != "rolled back":
         return "the way back does not work (%s): %s" % (r.status, r.reason)
+    if copy.marked != copy.only:
+        return "the drill did not cover all the data: %s was never changed" % ", ".join(sorted(copy.only - (copy.marked or set())))
     if mine["mounts"] and planted(mine["mounts"]):
         return "the data of the failed version is still there after going back"
     up.log("%s: drill: %s, then went back" % (run["service"], r.reason))
     return None
+
+
+def _door(folder):
+    """the first socket or pipe in a folder of this machine, or None; looked at as root, or a closed folder would hide one"""
+    from .update import HELPER
+    if "," in folder:
+        raise Refused("a comma in %s cannot be handed to docker" % folder)
+    r = sh(["docker", "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--mount",
+            "type=bind,src=%s,dst=/v,readonly" % folder, "--entrypoint", "python", HELPER, "-I", "-c", DOOR], timeout=900)
+    if r.returncode:
+        raise Refused("cannot look for sockets in %s: %s" % (folder, tail(r)))
+    return r.stdout.strip() or None
 
 
 def _look(mounts, code):

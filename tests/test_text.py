@@ -95,7 +95,7 @@ def by_text(rules):
 def test_rules():
     r = by_text(renovate.rules([
         ("web", "nginx:1", s()), ("db", "postgres:17.2@sha256:a", s(policy="patch")), ("cache", "redis:8.6", s(policy="minor")),
-        ("mail", "m:1.2", s(withdrawn=["1.3.0", "1.3.1"])), ("git", "g:15", s(versions="/^(11|15)\\./")), ("off", "o:1", s(policy="none"))]))
+        ("mail", "m:1.2", s(withdrawn=["1.3.0", "1.3.1"])), ("git", "g:15", s(versions="/^(11|15)\\./")), ("off", "o:1", s(policy="none"))]))  # noqa: E501
     assert r["ownersupdate: only images with a policy are updated"]["enabled"] is False
     assert r["web: a new major waits 7 days"]["minimumReleaseAge"] == "7 days"
     assert r["db: no major or minor"] == {"description": "db: no major or minor", "matchManagers": ["docker-compose"],

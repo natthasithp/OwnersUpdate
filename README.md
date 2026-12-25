@@ -106,7 +106,8 @@ this backup can be used; the service is not stopped for it.
   therefore stops the service twice.
 - The copy has its own network without a way out: not to the internet, not to your other containers, not to this machine. It
   gets no ports, no labels and no Docker socket. A service that cannot be cut off like that (host rights, devices, a socket) is
-  refused. Folders mounted read-only are the real ones, read-only.
+  refused. Folders mounted read-only are the real ones, read-only; one that holds a socket or a pipe is refused too, unless its
+  container path is in `skip` (then the copy gets an empty folder).
 - A service that needs the internet or another service to start will fail its trial. Name what it needs in `with` (data copied
   too) or in `trial_with` (started without data).
 - `check` runs in the copy. `check_host` does not: on this machine it would look at the real service. An image without a shell
