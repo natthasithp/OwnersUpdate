@@ -5,7 +5,8 @@ import subprocess
 import pytest
 
 from ownersupdate import cli, project, renovate
-from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref
+from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref, step
+from ownersupdate.update import _born
 
 
 def s(**kw):
@@ -30,6 +31,21 @@ def test_short_names():
     ("patch", "8.6-alpine", "8.6.2-alpine", True), ("none", "1", "2", False)])
 def test_policy(policy, old, new, ok):
     assert (policy_refusal(s(policy=policy), old, new) is None) == ok
+
+
+@pytest.mark.parametrize("old, new, want", [
+    ("17.2", "18.0", "major"), ("17.2", "17.3", "minor"), ("1.2.3", "v1.2.4", "patch"), ("17", "17.1", "minor"), ("8.6", "8.6.2", "patch"),
+    ("latest", "latest", None), ("1.2", "1.2", None), ("latest", "stable", "major"), ("1.2", None, "major"),
+    ("8.6-alpine", "8.6-slim", "patch")])
+def test_step(old, new, want):
+    assert step(old, new) == want
+
+
+@pytest.mark.parametrize("text, known", [
+    ("2026-12-01T10:00:00.123456789Z", True), ("2026-12-01T10:00:00+07:00", True), ("1970-01-01T00:00:00Z", False),
+    ("1980-01-01T00:00:01Z", False), ("", False), (None, False), ("0001-01-01T00:00:00Z", False), ("yesterday", False)])
+def test_when_an_image_was_built(text, known):
+    assert (_born(text) is not None) == known
 
 
 def test_a_new_major_must_be_asked_for():
@@ -126,6 +142,7 @@ def test_a_new_minor_can_wait_too():
     r = by_text(renovate.rules([("db", "postgres:17", s(minor_wait_days=5)), ("c", "redis:8", s(policy="patch", minor_wait_days=5))]))
     assert r["db: a new minor waits 5 days"]["matchUpdateTypes"] == ["minor"] and "db: a new major waits 7 days" in r
     assert "c: a new minor waits 5 days" not in r
+    assert r["c: a new patch waits 3 days"]["minimumReleaseAge"] == "3 days"
 
 
 def test_a_container_that_ends_while_we_look_is_no_error(monkeypatch):

@@ -15,9 +15,15 @@ DEFAULTS = {
     "skip": [],              # container paths that are not data, never saved and never put back
     "binds": [],             # host folders outside the project folder that may be saved and put back
     "dumps": {},             # name -> {"save": cmd, "check": cmd, "load": cmd}, for a database that must keep running
+    "counts": {},            # name -> command that prints a number, which must not be lower after the update
+    "count_drop": 0,         # by how many percent a count may fall all the same
+    "trial": False,          # try every update on an isolated copy first
+    "trial_with": [],        # services the copy needs besides `with`; they start there without data
     "neighbours": "project",  # which other containers must stay well: "project", "host" or "none"
     "health_wait": 240, "steady": 30, "stop_wait": 60, "reserve_gb": 2,
-    "policy": "minor", "major_wait_days": 7, "minor_wait_days": 0, "versions": None, "withdrawn": [],
+    "policy": "minor", "major_wait_days": 7, "minor_wait_days": 3, "patch_wait_days": 3,
+    "security": None,        # host command; exit code 0 says: this is a security fix, do not wait
+    "versions": None, "withdrawn": [],
 }
 POLICIES = ("all", "minor", "patch", "none")
 NEVER = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/mnt", "/media", "/opt", "/proc", "/root", "/run", "/sbin",
@@ -84,6 +90,17 @@ def full(repo):
 def numbers(tag):
     m = re.match(r"^[vV]?(\d+(?:\.\d+)*)", tag or "")
     return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def step(old_tag, new_tag):
+    """what kind of update this is: major, minor, patch, or None for a rebuild of the same tag"""
+    if new_tag and new_tag == old_tag:
+        return None
+    a, b = numbers(old_tag), numbers(new_tag)
+    if not a or not b or a[0] != b[0]:
+        return "major"                                       # also when the tags do not say
+    n = min(len(a), len(b))
+    return "patch" if n >= 2 and a[:2] == b[:2] or n < 2 and a == b else "minor"
 
 
 def policy_refusal(settings, old_tag, new_tag):
@@ -154,6 +171,11 @@ class Project:
         for n, d in out["dumps"].items():
             if not re.fullmatch(r"[A-Za-z0-9_-]+", n) or set(d) != {"save", "check", "load"}:
                 raise Refused("dump %s of %s needs save, check and load" % (n, service))
+        for n, c in out["counts"].items():
+            if not isinstance(c, str) and not (isinstance(c, dict) and set(c) == {"in", "run"} and c["in"] in [service] + out["with"]):
+                raise Refused("count %s of %s must be a command, or {in: a service of `with`, run: a command}" % (n, service))
+        if out["security"] is not None and not isinstance(out["security"], str):
+            raise Refused("setting security of %s must be a command" % service)
         return out
 
     def managed(self):
@@ -214,6 +236,15 @@ class Project:
                     os.remove(tmp)
         raise Refused("the image line of %s cannot be changed safely: write it out as `image: name:tag` in the service "
                       "itself, not in something it extends or merges" % service)
+
+    def missing_files(self, service):
+        """files on this machine that the service is started with and that are not there (any more)"""
+        cfg = self.service(service)
+        paths = [v["source"] for v in cfg.get("volumes") or [] if v["type"] == "bind"]
+        for kind in ("secrets", "configs"):
+            for x in cfg.get(kind) or []:
+                paths.append(((self.config.get(kind) or {}).get(x["source"]) or {}).get("file"))
+        return [p for p in paths if p and not os.path.lexists(p)]
 
     # ------------------------------------------------------------ comparing file and container
     def drift(self, service, container):

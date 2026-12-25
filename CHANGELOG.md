@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+- `trial` and `update --trial` (setting `trial`): the new version runs on a copy of the data first, in a network without a way out.
+- `drill`: a fire drill on a copy, an update that fails on purpose and the way back. `drill --copy last` tests a kept backup.
+- `counts`: numbers that must not be lower after the update, or it is rolled back.
+- **Changed:** a new minor or patch version now waits until it is 3 days old and a major one 7 days (result "waiting", exit code 0).
+  `--security` or the setting `security` installs a security fix at once. `minor_wait_days: 0` and `patch_wait_days: 0` bring the
+  old behaviour back. The Renovate rules follow.
+- There must be room for the new image before it is pulled.
+- An update is refused when the way back is not open: the old image or a file the service starts with is gone.
+- README: a check runs again on the old version after a roll-back, so it must only read.
+
 ## 0.1.0
 
 First release.

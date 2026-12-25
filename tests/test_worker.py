@@ -250,3 +250,16 @@ def test_any_tree_survives_the_round_trip(tmp_path_factory, a, b):
 def test_command_line_reports_errors_as_json(tmp_path, capsys):
     assert w.main(["verify", str(tmp_path), "b", "f"]) == 1
     assert "never finished" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_unpack_makes_an_exact_copy_and_only_in_empty_folders(place, tmp_path):
+    vols, bk, old, new = place
+    dest = [tmp_path / "c0", tmp_path / "c1"]
+    for d in dest:
+        d.mkdir()
+    w.unpack([str(d) for d in dest], str(bk), "b")
+    assert look(dest) == old and look(vols) == new
+    with pytest.raises(w.Bad, match="not empty"):
+        w.unpack([str(d) for d in dest], str(bk), "b")
+    with pytest.raises(w.Bad, match="2 folders"):
+        w.unpack([str(tmp_path / "c0")], str(bk), "b")

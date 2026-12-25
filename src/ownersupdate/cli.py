@@ -9,7 +9,8 @@ from . import __version__, renovate
 from .project import Project, Refused
 from .update import Broken, Result, Updater
 
-HELP = """exit codes: 0 updated or nothing to do, 1 not updated and the old version is running, 2 refused, 3 needs you now"""
+HELP = """exit codes: 0 updated, nothing to do, waiting, or passed; 1 not updated or not passed, and the old version is running;
+2 refused; 3 needs you now"""
 
 
 def parser():
@@ -26,6 +27,16 @@ def parser():
         c = sub.add_parser(cmd, help=text)
         c.add_argument("service", nargs="*", help="default: every service named in x-ownersupdate, one after the other")
         c.add_argument("--to", metavar="IMAGE", help="the new image; default is what the compose file says")
+        if cmd == "update":
+            c.add_argument("--trial", action="store_true", help="try it on an isolated copy first")
+            c.add_argument("--security", action="store_true", help="this is a security fix: do not wait for its age")
+    c = sub.add_parser("trial", help="try an update on an isolated copy; the service is stopped only while its data is copied")
+    c.add_argument("service")
+    c.add_argument("--to", metavar="IMAGE", help="the new image; default is what the compose file says")
+    c = sub.add_parser("drill", help="fire drill on an isolated copy: an update that fails on purpose, and the way back")
+    c.add_argument("service")
+    c.add_argument("--to", metavar="IMAGE", help="the image to fail with; default is the version that runs")
+    c.add_argument("--copy", metavar="ID", help="use the kept copy of this run, or `last`; the service is not stopped then")
     for cmd, text in (("continue", "finish a run that was cut off"),
                       ("keep", "after a cut-off or failed run: the new version with its data"),
                       ("back", "version and data as before the last update")):
@@ -75,7 +86,7 @@ def main(argv=None):
                 if a.cmd == "plan":
                     code = max(code, _plan(up, n, a))
                     continue
-                r = show(up.update(n, a.to))
+                r = show(up.update(n, a.to, trial=a.trial or None, security=a.security))
                 code = max(code, r)
                 if r in (1, 3):                              # one failure is enough for one round
                     break
@@ -84,7 +95,7 @@ def main(argv=None):
             for n in a.service or sorted(project.config["services"]):
                 for r in up.runs(n):
                     print(json.dumps(r) if a.json else "%s  %s  %-12s %s -> %s\n    %s" % (
-                        r["id"], n, r["phase"], r["old"].split("@")[0], r["new"].split("@")[0], r["folder"]))
+                        r["id"], n, (r["kind"] + " " if r.get("kind", "update") != "update" else "") + r["phase"], r["old"].split("@")[0], r["new"].split("@")[0], r["folder"]))
             return 0
         if a.cmd == "forget":
             if a.keep < 0:
@@ -95,6 +106,10 @@ def main(argv=None):
         if a.cmd == "back" and not a.yes:
             raise Refused("everything %s wrote since the update leaves the service and stays only in the saved copy; "
                           "say --yes if that is right" % a.service)
+        if a.cmd == "trial":
+            return show(up.trial(a.service, a.to))
+        if a.cmd == "drill":
+            return show(up.drill(a.service, a.to, a.copy))
         return show({"continue": up.resume, "keep": up.keep, "back": up.back}[a.cmd](a.service))
     except Refused as e:
         return show(Result("refused", getattr(a, "service", None) and str(a.service) or "-", reason=str(e)))
@@ -114,9 +129,10 @@ def _plan(up, name, a):
     if a.json:
         print(json.dumps(p))
     else:
-        print("%s: %s -> %s\n  stopped and saved together with: %s\n  data: %s\n  dumps: %s" % (
+        print("%s: %s -> %s\n  stopped and saved together with: %s\n  data: %s\n  dumps: %s\n  last drill: %s" % (
             name, p["old"], p["new"], ", ".join(p["with"]) or "nothing else",
-            ", ".join("%s (%s)" % (m["path"], m["source"]) for m in p["mounts"]) or "none", ", ".join(p["dumps"]) or "none"))
+            ", ".join("%s (%s)" % (m["path"], m["source"]) for m in p["mounts"]) or "none", ", ".join(p["dumps"]) or "none",
+            p["last_drill"]))
     return 0
 
 

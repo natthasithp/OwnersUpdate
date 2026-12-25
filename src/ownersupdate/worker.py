@@ -329,6 +329,8 @@ def _dress(path, r):
 
 def _put(root, r, src):
     path = _inside(root, r["p"])
+    if r["p"] == "." and os.path.isdir(path) and not os.listdir(path):
+        return                                               # the top of an empty volume is there already
     if r["t"] == "d":
         os.mkdir(path, 0o700)
         return                                               # dressed at the end, when nothing is written into it any more
@@ -501,6 +503,19 @@ def restore(roots, folder, name, failed):
     return {"phase": "done"}
 
 
+def unpack(roots, folder, name):
+    """Put backup `name` into empty folders, for a copy of the service. Nothing that exists is changed."""
+    rec = _record_of(folder, name)
+    if rec["roots"] != len(roots):
+        raise Bad("backup %s holds %d folders, not %d" % (name, rec["roots"], len(roots)))
+    for root in roots:
+        if os.listdir(root):
+            raise Bad("%s is not empty" % root)
+    _read(folder, name, rec, roots)
+    compare(roots, folder, name)
+    return rec
+
+
 def undo(roots, folder, failed):
     """Take an unfinished restore back: the data is again as it was before it"""
     j = _load(_journal(folder, failed))
@@ -522,7 +537,7 @@ def undo(roots, folder, failed):
 
 
 def main(argv):
-    """worker.py <measure|backup|verify|restore|undo> <backup folder> <name> <failed name> <data folder>..."""
+    """worker.py <measure|backup|verify|unpack|restore|undo> <backup folder> <name> <failed name> <data folder>..."""
     what, folder, name, failed, roots = argv[0], argv[1], argv[2], argv[3], argv[4:]
     try:
         with open(os.path.join(folder, ".helper.lock"), "a", encoding="utf-8") as lock:
@@ -532,7 +547,8 @@ def main(argv):
                 raise Bad("another helper is still working on this folder") from e
             _own(lock.name)
             out = {"measure": lambda: measure(roots, folder), "backup": lambda: backup(roots, folder, name),
-                   "verify": lambda: verify(folder, name), "undo": lambda: undo(roots, folder, failed),
+                   "verify": lambda: verify(folder, name), "unpack": lambda: unpack(roots, folder, name),
+                   "undo": lambda: undo(roots, folder, failed),
                    "restore": lambda: restore(roots, folder, name, failed)}[what]()
     except (Bad, OSError) as e:
         print(json.dumps({"error": str(e) or type(e).__name__}))

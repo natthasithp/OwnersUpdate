@@ -1,0 +1,216 @@
+"""A throw-away copy of a service and its data, where an update can fail without harm.
+
+The copy has no way out: its own internal network without an address on this machine, no ports, no labels (a proxy that
+watches Docker would send visitors to it), no Docker socket. What cannot be cut off like that is refused.
+"""
+import hashlib
+import json
+import os
+import re
+import stat
+
+from .project import NEVER, Project, Refused, docker, inspect, sh, tail
+
+LABEL = "ownersupdate.copy"
+KEEP = {"image", "command", "entrypoint", "environment", "user", "group_add", "working_dir", "healthcheck", "init", "tmpfs",
+        "read_only", "shm_size", "stop_signal", "stop_grace_period", "sysctls", "ulimits", "cap_add", "cap_drop", "security_opt",
+        "hostname", "domainname", "secrets", "configs", "mem_limit", "mem_reservation", "memswap_limit", "mem_swappiness", "cpus",
+        "cpu_count", "cpu_percent", "cpu_shares", "cpu_quota", "cpu_period", "cpuset", "pids_limit", "oom_kill_disable",
+        "oom_score_adj", "platform", "stdin_open", "tty", "runtime"}
+DROP = {"container_name", "ports", "expose", "networks", "network_mode", "restart", "labels", "label_file", "logging", "depends_on",
+        "links", "external_links", "extra_hosts", "dns", "dns_opt", "dns_search", "mac_address", "profiles", "build", "develop",
+        "pull_policy", "scale", "annotations", "attach", "env_file", "volumes", "deploy"}
+CAPS = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_RAWIO", "SYS_BOOT", "SYS_TIME", "BPF", "PERFMON", "DAC_READ_SEARCH"}
+CONTROL = ("/run/docker.sock", "/var/run/docker.sock", "/run/containerd", "/run/podman", "/run/systemd", "/run/dbus")
+
+
+def docker_root():
+    """the folder Docker keeps images and volumes in, or the nearest one above it that can be looked at"""
+    path = docker("info", "--format", "{{.DockerRootDir}}")
+    while not os.path.isdir(path):
+        path = os.path.dirname(path) or "/"
+    return path
+
+
+def name_of(run):
+    whole = "%s/%s" % (run["project"], run["service"])
+    return "ou-copy-%s-%s" % (re.sub("[^a-z0-9]+", "-", whole.lower())[:30].strip("-"), hashlib.sha256(whole.encode()).hexdigest()[:8])
+
+
+def _volume(run, i):
+    return "%s-%d" % (name_of(run), i)
+
+
+def sweep(run):
+    """remove everything of the copy; found by its label and its name, so also after a crash"""
+    name = name_of(run)
+    sh(["docker", "rm", "-f", "ownersupdate-%s-%s" % (name, run["service"])])        # its helper
+    for what, find, remove in (
+            ("containers", ["ps", "-aq", "--filter", "label=com.docker.compose.project=" + name], ["rm", "-f", "-v"]),
+            ("volumes", ["volume", "ls", "-q", "--filter", "label=%s=%s" % (LABEL, name)], ["volume", "rm"]),
+            ("networks", ["network", "ls", "-q", "--filter", "label=com.docker.compose.project=" + name], ["network", "rm"])):
+        found = docker(*find).split()
+        if found:
+            docker(*remove, *found)
+        if docker(*find):
+            raise RuntimeError("%s of %s are still there" % (what, name))
+
+
+def group(p, run):
+    """every service of the copy"""
+    more = p.settings(run["service"])["trial_with"]
+    return [run["service"]] + run["with"] + [n for n in more if n != run["service"] and n not in run["with"]]
+
+
+def refuse(p, run):
+    """Refused, before anything is touched, when the copy could not be cut off from the rest"""
+    if int(docker("version", "--format", "{{.Server.Version}}").split(".")[0]) < 28:
+        raise Refused("a trial or a drill needs Docker 28 or newer: older ones cannot cut a network off from this machine")
+    if run["dumps"]:
+        raise Refused("a trial or a drill of %s would not have its database (%s): a dump is not a copy that can run"
+                      % (run["service"], ", ".join(run["dumps"])))
+    for n in group(p, run):
+        _service(p, run, n, "-")
+
+
+def _service(p, run, name, image):
+    """the settings of one service of the copy"""
+    cfg = p.service(name)
+
+    def no(what):
+        raise Refused("%s cannot be tried on a copy, because the copy could reach out of it: %s" % (name, what))
+    odd = [k for k, v in cfg.items() if v and k not in KEEP | DROP and not k.startswith("x-")]
+    if odd:
+        no("it uses `%s`" % "`, `".join(sorted(odd)))
+    if str(cfg.get("network_mode") or "").startswith(("service:", "container:")):
+        no("it shares the network of another container")
+    caps = {str(c).upper().replace("CAP_", "", 1) for c in cfg.get("cap_add") or []} & CAPS
+    if caps:
+        no("it has the rights %s" % ", ".join(sorted(caps)))
+    out = {k: v for k, v in cfg.items() if k in KEEP and v is not None}
+    out["image"] = image
+    if (cfg.get("deploy") or {}).get("resources"):
+        limits = {k: {n: x for n, x in v.items() if n != "devices"} for k, v in cfg["deploy"]["resources"].items()}
+        out["deploy"] = {"resources": limits}
+    names = {cfg.get("container_name")} | {a for n in (cfg.get("networks") or {}).values() for a in (n or {}).get("aliases") or []}
+    out["networks"] = {"default": {"aliases": sorted(n for n in names if n)}}
+    out["volumes"] = [_mount(p, run, v, no) for v in cfg.get("volumes") or []]
+    return out
+
+
+def _mount(p, run, v, no):
+    if v["type"] == "tmpfs":
+        return v
+    if v["type"] not in ("volume", "bind"):
+        no("%s is a %s mount" % (v["target"], v["type"]))
+    src = v.get("source")
+    if v["type"] == "volume":
+        real = ((p.config.get("volumes") or {}).get(src) or {}).get("name", src)
+    else:
+        real = os.path.realpath(src)
+    for i, m in enumerate(run["mounts"]):
+        if (m["type"], m["source"]) == (v["type"], real):
+            keep = {k: v[k] for k in ("target", "read_only", "volume") if k in v}
+            return dict(keep, type="volume", source="copy%d" % i)
+    empty = {"type": "volume", "target": v["target"]}
+    if v["type"] == "volume":                                # not data of this service: never the live one, not even to read
+        return empty
+    try:
+        mode = os.stat(real).st_mode
+    except OSError as e:
+        raise Refused("cannot look at %s (%s)" % (real, e.strerror)) from e
+    if not stat.S_ISDIR(mode) and not stat.S_ISREG(mode):
+        no("%s is a socket or a device" % src)
+    if stat.S_ISDIR(mode) and (real in NEVER or any((os.path.realpath(c) + os.sep).startswith(real + os.sep) for c in CONTROL)):
+        no("it sees the folder %s of this machine" % real)
+    if stat.S_ISDIR(mode) and not v.get("read_only"):
+        return empty                                         # in `skip`: said not to be data
+    return {"type": "bind", "source": real, "target": v["target"], "read_only": True}
+
+
+def build(up, run, source, image):
+    """fill new volumes from the backup in folder `source`, write the compose file of the copy, start what the service needs;
+    -> the updater of the copy"""
+    from .update import Broken, Updater
+    p, name, s = up.p, name_of(run), up.p.settings(run["service"])
+    folder = os.path.join(run["folder"], "copy")
+    os.makedirs(folder, mode=0o700)
+    mounts = []
+    for i, m in enumerate(run["mounts"]):
+        docker("volume", "create", "--label", "%s=%s" % (LABEL, name), _volume(run, i))
+        mounts.append({"type": "volume", "source": _volume(run, i), "path": m["path"]})
+    if mounts:
+        up._helper(dict(run, folder=source, mounts=mounts), "unpack", "before")
+    services = {run["service"]: _service(p, run, run["service"], image)}
+    others = [n for n in group(p, run) if n != run["service"]]
+    for n in others:
+        services[n] = _service(p, run, n, p.container(n)["Image"])
+    lines = ["name: " + name, "volumes: " + json.dumps({"copy%d" % i: {"name": m["source"], "external": True} for i, m in enumerate(mounts)}),
+             "networks: " + json.dumps({"default": {"internal": True, "driver_opts": {
+                 "com.docker.network.bridge.gateway_mode_ipv%d" % v: "isolated" for v in (4, 6)}}})]
+    for kind in ("secrets", "configs"):
+        used = {x["source"] for c in services.values() for x in c.get(kind) or []}
+        lines.append("%s: %s" % (kind, json.dumps({k: v for k, v in (p.config.get(kind) or {}).items() if k in used})))
+    lines.append("services:")
+    for n, c in services.items():
+        lines.append("  %s:" % json.dumps(n))
+        lines += ["    %s: %s" % (k, v if k == "image" else json.dumps(v)) for k, v in c.items()]
+    path = os.path.join(folder, "compose.yaml")
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")                    # may hold passwords from the environment: readable by nobody else
+    mine = dict(s, check_host=[], dumps={}, neighbours="none", trial=False, allow_unchecked=True, skip=s["skip"] + [
+        v["target"] for n in [run["service"]] + run["with"] for v in services[n]["volumes"] if not v.get("source")])
+    if s["check_host"]:
+        up.log("%s: check_host is left out, on this machine it would look at the real service" % run["service"])
+    copy = Updater(Project([path], name=name, settings={"services": {run["service"]: mine}}), os.path.join(folder, "state"),
+                   log=lambda text: up.log("copy of " + text))
+    if others:
+        r = copy.p.compose("up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", str(s["health_wait"]),
+                           *others, timeout=s["health_wait"] + 300)
+        if r.returncode:
+            raise Broken("%s did not start in the copy: %s" % (", ".join(others), tail(r)))
+    return copy, dict(run, mounts=mounts, neighbours={}, folder=folder)
+
+
+def trial(up, run, source):
+    """the new version on a copy of the data; None when it is well, or the reason"""
+    copy, mine = build(up, run, source, run["new"])
+    return copy._up_and_check(mine) or copy._fallen(mine)
+
+
+def drill(up, run, source):
+    """the old version on the restored copy, an update that fails on purpose, and the way back; None, or what does not work"""
+    copy, mine = build(up, run, source, run["old"])
+    bad = copy._up_and_check(mine) or copy._fallen(mine)
+    if bad:
+        return "the old version does not run on the restored copy: %s" % bad
+    r = copy._locked(run["service"], lambda: copy._update(run["service"], run["new"], trial=False, drill=True))
+    if r.status != "rolled back":
+        return "the way back does not work (%s): %s" % (r.status, r.reason)
+    if mine["mounts"] and planted(mine["mounts"]):
+        return "the data of the failed version is still there after going back"
+    up.log("%s: drill: %s, then went back" % (run["service"], r.reason))
+    return None
+
+
+def _look(mounts, code):
+    from .update import HELPER
+    cmd = ["docker", "run", "--rm", "--network", "none", "--security-opt", "label=disable"]
+    for i, m in enumerate(mounts):
+        if (inspect(m["source"])[0].get("Labels") or {}).get(LABEL) is None:
+            raise RuntimeError("%s is not a volume of a copy" % m["source"])
+        cmd += ["--mount", "type=volume,src=%s,dst=/v/%d" % (m["source"], i)]
+    r = sh(cmd + ["--entrypoint", "python", HELPER, "-I", "-c", "import glob, os; " + code])
+    if r.returncode:
+        raise RuntimeError("the drill could not use its copy: %s" % tail(r))
+    return r.stdout.split()
+
+
+def plant(mounts):
+    """something only the failed version knows; the way back must take it away. Only ever in the volume of a copy."""
+    if mounts:
+        _look(mounts, "[open(d + '/ownersupdate-drill', 'x').close() for d in glob.glob('/v/*')]")
+
+
+def planted(mounts):
+    return _look(mounts, "print(len(glob.glob('/v/*/ownersupdate-drill')))") != ["0"]

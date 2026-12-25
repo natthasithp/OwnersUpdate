@@ -17,8 +17,8 @@ $ echo $?
 (Example output; the names are invented.)
 
 > **Early version (alpha).** An independent check of 0.1.0 found faults. They are fixed, but those fixes are proven only by our own
-> tests, not by a second independent check. This version has not yet done updates on a live system of ours. Trying an update on a
-> copy of your data first is planned for the next version; today you have to do that yourself.
+> tests, not by a second independent check. This version has not yet done updates on a live system of ours. Run `drill` and `trial`
+> for your service before you trust it with an update.
 
 Python 3.10 or newer on Linux, Docker with Compose v2. No Python dependencies. MIT licensed.
 
@@ -29,6 +29,9 @@ Python 3.10 or newer on Linux, Docker with Compose v2. No Python dependencies. M
 - **What was written after the update is not in the restored data.** A failed check puts back the data as it was at the stop.
   What the new version wrote stays in a second copy.
 - **It is only as good as your check.** "The container runs" says little. Write a check that uses the service.
+- **A check must only read.** After a roll-back the same check runs again, on the old version with your restored data. What a
+  check writes there stays there: at best the data is no longer exactly as before, at worst the check then fails for the old
+  version too and the run ends as "needs you".
 - **It needs room**: the copy before the update, a second copy when it fails, and the data once more unpacked. When the room
   is not there, it refuses before it stops anything.
 - **It is not your backup system.** The copies lie on the same machine.
@@ -69,6 +72,8 @@ Then:
 ownersupdate plan app                          # what would happen; changes nothing
 ownersupdate update app --to example/app:4.2   # update, check, roll back if needed
 ownersupdate update app                        # the image the compose file names now
+ownersupdate drill app                         # fire drill on a copy: does the way back work?
+ownersupdate trial app --to example/app:4.2    # would this update work? tried on a copy
 ownersupdate list app                          # runs and their copies
 ownersupdate back app --yes                    # version and data as before the last update
 ownersupdate continue app                      # finish a run that was cut off
@@ -82,10 +87,57 @@ other lines stay as they are. An image that comes from `extends` or a merged blo
 
 | Exit code | Meaning |
 |---|---|
-| 0 | updated, or nothing to do |
-| 1 | not updated; the old version is running with its data |
+| 0 | updated, nothing to do, waiting (the release is too young), or a trial or drill that passed |
+| 1 | not updated, or a trial or drill that failed; the old version is running with its data |
 | 2 | refused; nothing was touched |
 | 3 | needs you now: the output says what is left and what to type |
+
+### Trial and drill: first on a copy
+
+`trial` starts the new version on a copy of your data and runs your checks there. If it fails, your service never saw the new
+version. `update --trial`, or `trial: true` in the settings, does this before every update and stops when it fails.
+
+`drill` asks the other question: does the way back work? On the copy it starts the old version, updates it, lets the check fail
+on purpose, goes back, and looks whether the old version runs with the old data. Do it once before you trust a service to this
+tool, and now and then after that. `drill app --copy last` does it with the copy kept from the last update, and so tests that
+this backup can be used; the service is not stopped for it.
+
+- **The service is stopped while its data is copied**, then started again; the trial goes on beside it. An update with a trial
+  therefore stops the service twice.
+- The copy has its own network without a way out: not to the internet, not to your other containers, not to this machine. It
+  gets no ports, no labels and no Docker socket. A service that cannot be cut off like that (host rights, devices, a socket) is
+  refused. Folders mounted read-only are the real ones, read-only.
+- A service that needs the internet or another service to start will fail its trial. Name what it needs in `with` (data copied
+  too) or in `trial_with` (started without data).
+- `check` runs in the copy. `check_host` does not: on this machine it would look at the real service. A service with `dumps`
+  cannot be tried.
+- It needs Docker 28 or newer, room for one more copy and the data unpacked (a drill: three copies and twice the data unpacked),
+  and the memory for a second container meanwhile. When there is no room, it refuses first.
+- While it runs, the settings of the service, passwords included, lie in a file only you can read. It is deleted afterwards.
+
+### Counts that must not fall
+
+A new version can start well with half of the data gone. Say what to count:
+
+```yaml
+    app:
+      counts:
+        orders: app-cli count orders                                   # inside the container; must print a number
+        rows: {in: db, run: "psql -U app -Atc 'select count(*) from orders'"}    # inside a service named in `with`
+```
+
+The numbers are taken before the stop and again after the update. When one is lower, the update is rolled back.
+If entries expire by themselves, as in a cache, allow that with `count_drop: 5` (percent).
+
+### New releases wait three days
+
+A broken release is often withdrawn within days. A new minor or patch version is installed when it is 3 days old, a major one
+after 7 days; until then the result is "waiting", exit code 0. **A security fix should not wait**: `update app --security` installs it at
+once. No tool can tell from an image alone whether it is one, so for unattended runs name a command that decides, for example with
+your vulnerability scanner. It gets the two images in `OWNERSUPDATE_OLD` and `OWNERSUPDATE_NEW`; exit code 0 means: do not wait.
+
+The age is the build date the image states. If it states none, the days count from when this tool first saw it. A rebuild of the
+same tag does not wait: it is mostly there to bring fixes.
 
 ### Settings
 
@@ -100,14 +152,20 @@ Under `services: <name>:`, or under `defaults:` for all.
 | `dumps` | none | `name: {save, check, load}`, for a database that must keep running for others |
 | `skip` | none | container paths that are not data |
 | `binds` | none | folders outside the project folder that may be saved and put back |
+| `counts` | none | `name: command` that prints a number; it must not be lower after the update |
+| `count_drop` | 0 | by how many percent a count may fall all the same |
+| `trial` | false | try every update on a copy first |
+| `trial_with` | none | services the copy needs besides `with`; they start there without data |
 | `neighbours` | project | which other containers must stay well: `project`, `host` or `none` |
 | `health_wait` | 240 | seconds to wait for a healthy container |
 | `steady` | 30 | seconds it must stay well |
 | `stop_wait` | 60 | seconds to wait for a clean stop |
 | `reserve_gb` | 2 | free space that must be left |
 | `policy` | minor | which steps are allowed: `all`, `minor`, `patch`, `none`. A new major needs `all`, and so does a tag without a version, like `latest` |
-| `major_wait_days` | 7 | how old a new major must be (used by the Renovate rules) |
-| `minor_wait_days` | 0 | the same for a new minor |
+| `major_wait_days` | 7 | how old a new major must be; also written into the Renovate rules |
+| `minor_wait_days` | 3 | the same for a new minor |
+| `patch_wait_days` | 3 | the same for a new patch version |
+| `security` | none | command on this machine; exit code 0 means: a security fix, do not wait |
 | `versions` | none | a Renovate `allowedVersions` value, for the Renovate rules |
 | `withdrawn` | none | versions never to install, for example ones the maker took back |
 
@@ -119,6 +177,14 @@ from ownersupdate import Project, Updater
 r = Updater(Project(["compose.yaml"])).update("app", "example/app:4.2")
 print(r.status, r.reason, r.exit_code)
 ```
+
+## Before anything is stopped
+
+- There is room for the new image, before it is pulled. The registry says how large the download is, but not which layers are here
+  already, so this asks for more than is needed.
+- There is room for the copies.
+- The way back is open: the compose file can be set to the old image, that image is still here, and every file the service is
+  started with still exists.
 
 ## How the data stays safe
 
@@ -162,13 +228,13 @@ none of them:
 
 | | [Belay](https://github.com/joel/belay) (joel) 0.1.1 | [Belay](https://github.com/El-Mundos/belay) (El-Mundos) 0.2.23 | [Parachute](https://github.com/KazzyAPI/parachute) 1.0.0 | [backup-tower](https://github.com/Hudint/backup-tower) | OwnersUpdate |
 |---|---|---|---|---|---|
-| Tries the update on a copy first | yes | not found | not found | not found | no |
+| Tries the update on a copy first | yes | not found | not found | not found | yes, if you ask for it |
 | Looks at the backup before restoring | yes, reads the archive | no, errors of `tar` are ignored | yes, checksum and archive | yes, checksum | yes, every file |
 | Restores by | emptying, then unpacking | emptying, then unpacking | emptying, then unpacking | emptying, then unpacking | unpacking beside the data, comparing, renaming |
 | After a cut-off restore | starts it again by itself | data stays in its backup | has a recovery step | no way to go on found | `continue` |
 
-The two projects called Belay have nothing to do with each other. If you want a service that watches your containers and tries each
-update on a copy, look at joel's. What this one adds: your data is not removed until its replacement is unpacked and compared, and
+The two projects called Belay have nothing to do with each other. If you want a service that watches your containers by itself and
+tries each update on a copy, look at joel's. What this one adds: your data is not removed until its replacement is unpacked and compared, and
 what the failed version left is kept.
 
 Tell us if something here is wrong or has changed. For Watchtower, Tugtainer, Diun and What's Up Docker we found no restore of data. We
@@ -181,7 +247,7 @@ So choose this one if a service keeps data you care about, and you want the way 
 ```
 pip install -e ".[test]"
 pytest                  # without Docker
-OU_DOCKER=1 pytest      # also starts and removes throw-away containers named ou-test-*
+OU_DOCKER=1 pytest      # also starts and removes throw-away containers named ou-test-* and ou-copy-*
 ```
 
 ## Licence
