@@ -10,6 +10,7 @@ and at the end: ok, aborted (nothing changed), rolled back, or needs you; for a 
 import contextlib
 import datetime
 import fcntl
+import glob
 import json
 import os
 import re
@@ -144,7 +145,7 @@ class Updater:
     def _plan(self, service, to, drill=False):
         self._local()
         cfg, s = self.p.service(service), self.p.settings(service)
-        if cfg.get("build"):
+        if cfg.get("build") and not s["local_image"]:
             raise Refused("%s is built here, not pulled" % service)
         for r in self.runs(service):
             if r["phase"] in OPEN:
@@ -157,16 +158,22 @@ class Updater:
         for d in inspect(c["Image"])[0].get("RepoDigests") or []:
             digests.setdefault(full(d.split("@")[0]), d.split("@")[1])
         digest = digest or digests.get(full(repo))
-        if not digest:
-            raise Refused("the running image of %s has no digest, so it could not be fetched again; was it built here?" % service)
-        old = "%s%s@%s" % (repo, ":" + tag if tag else "", digest)
+        if s["local_image"]:
+            old = self._own_name(repo, c["Image"])
+            if sh(["docker", "image", "inspect", c["Image"]]).returncode:
+                raise Refused("the way back is not open: the running image of %s is not on this machine any more" % service)
+        elif not digest:
+            raise Refused("the running image of %s has no digest, so it could not be fetched again; was it built here? "
+                          "Then set `local_image: true`" % service)
+        else:
+            old = "%s%s@%s" % (repo, ":" + tag if tag else "", digest)
         new = to or (old if drill else cfg["image"])
         nrepo, ntag, ndig = split_ref(new)
         if full(nrepo) != full(repo):
             raise Refused("%s is another image than %s" % (nrepo, repo))
         if not ntag and not ndig:
             raise Refused("name a tag or a digest for %s" % nrepo)
-        why = None if drill else policy_refusal(s, tag, ntag)
+        why = None if drill or s["local_image"] else policy_refusal(s, tag, ntag)
         if why:
             raise Refused(why)
         group = {service: c}
@@ -180,7 +187,7 @@ class Updater:
         for ref in (new, old):                               # both ways must be open before anything stops
             self.p.set_image(service, ref, write=False)
         r = sh(["docker", "image", "inspect", "--format", "{{.Id}}", old])
-        if r.returncode or r.stdout.strip() != c["Image"]:
+        if not s["local_image"] and (r.returncode or r.stdout.strip() != c["Image"]):
             raise Refused("the way back is not open: the old image %s is not on this machine under that name; pull it first" % old)
         gone = [f for n in group for f in self.p.missing_files(n)]
         if gone:
@@ -361,7 +368,7 @@ class Updater:
             return "the data of %s is not attached any more" % ", ".join(lost)
         for where, cmds in ((["docker", "exec", c["Id"], "sh", "-c"], s["check"]), (["sh", "-c"], s["check_host"])):
             for cmd in cmds:
-                r = sh(where + [cmd], timeout=60)
+                r = sh(where + [cmd], timeout=s["check_timeout"])
                 if r.returncode:
                     return "check failed: %s (exit code %d) %s" % (cmd, r.returncode, tail(r) if r.stderr or r.stdout else "")
         mine = {self.p.container(n)["Name"].lstrip("/") for n in [service] + run["with"]}
@@ -412,6 +419,37 @@ class Updater:
                 return what()
         except Refused as e:
             return Result("refused", service, reason=str(e))
+
+    @staticmethod
+    def _own_name(repo, image_id):
+        """The name an image built here keeps: a tag like `latest` moves with the next build, and an image without a tag is what
+        `docker image prune` removes, the way back with it."""
+        return "%s:ownersupdate-%s" % (repo, image_id.split(":")[-1][:20])
+
+    def _built_here(self, plan):
+        """give both images of a `local_image` service their own names; -> (name of the new one, its id)"""
+        docker("tag", plan["image_id"], plan["old"])
+        r = sh(["docker", "image", "inspect", "--format", "{{.Id}}", plan["new"]])
+        if r.returncode:
+            raise Refused("%s is not on this machine; build it first" % plan["new"])
+        new_id = r.stdout.strip()
+        new = self._own_name(split_ref(plan["new"])[0], new_id)
+        docker("tag", new_id, new)
+        return new, new_id
+
+    @staticmethod
+    def _there(ref):
+        """an image built here is never pulled: on a registry somebody else could own that name"""
+        if sh(["docker", "image", "inspect", ref]).returncode:
+            raise Refused("the image %s was built here and is not on this machine any more" % ref)
+
+    def _fetch(self, plan, s, drill=False):
+        """the new image, on this machine; -> (its lasting name, its id)"""
+        if s["local_image"]:
+            return self._built_here(plan)
+        if not drill:
+            self._image_room(plan["new"], s["reserve_gb"], plan["image_id"])
+        return self._pull(plan["new"])
 
     def _image_room(self, ref, reserve_gb, image_id):
         """Room for the new image, before it is pulled. Its size is guessed from the present one: asking the registry would
@@ -484,12 +522,10 @@ class Updater:
         s = self.p.settings(service)
         try:
             plan = self._plan(service, to, drill)
-            if not drill:
-                self._image_room(plan["new"], s["reserve_gb"], plan["image_id"])
-            new, new_id = self._pull(plan["new"])
+            new, new_id = self._fetch(plan, s, drill)
             if new_id == plan["image_id"] and not drill:
                 return Result("nothing to do", service, plan["old"], new)
-            why = None if drill or security else self._young(plan, new, s)
+            why = None if drill or security or s["local_image"] else self._young(plan, new, s)
         except (RuntimeError, OSError) as e:
             raise Refused(str(e)) from e
         if why:
@@ -544,8 +580,7 @@ class Updater:
             s = self.p.settings(service)
             try:
                 plan = self._plan(service, to)
-                self._image_room(plan["new"], s["reserve_gb"], plan["image_id"])
-                new, new_id = self._pull(plan["new"])
+                new, new_id = self._fetch(plan, s)
             except (RuntimeError, OSError) as e:
                 raise Refused(str(e)) from e
             if new_id == plan["image_id"]:
@@ -566,10 +601,11 @@ class Updater:
                 kept = self._kept(service, copy) if copy else None
                 if kept:
                     plan.update({k: kept[k] for k in ("old", "with", "mounts")}, new=plan["new"] if to else kept["old"])
-                    self._pull(plan["old"])
-                if to:
-                    self._image_room(plan["new"], s["reserve_gb"], plan["image_id"])
-                plan["new"] = self._pull(plan["new"])[0]
+                    if s["local_image"]:
+                        self._there(plan["old"])
+                    else:
+                        self._pull(plan["old"])
+                plan["new"] = self._fetch(plan, s, drill=not to)[0]
             except (RuntimeError, OSError) as e:
                 raise Refused(str(e)) from e
             run = self._new_run(plan, s, kind="drill")
@@ -730,7 +766,9 @@ class Updater:
             if run["dumps"]:
                 self._put_dumps(run, side)
             self._start(run, run["with"])
-        if sh(["docker", "image", "inspect", ref]).returncode:
+        if self.p.settings(run["service"])["local_image"]:
+            self._there(ref)
+        elif sh(["docker", "image", "inspect", ref]).returncode:
             self._pull(ref)
         return self._up_and_check(run)
 
@@ -823,6 +861,17 @@ class Updater:
         except Refused as e:
             return Result("refused", service, reason=str(e))
 
+    def _untag(self, service):
+        """names given to images built here go with the last run that needs them; Docker keeps an image that is in use"""
+        need = {self.p.service(service)["image"]}
+        for path in glob.glob(os.path.join(glob.escape(self.state), "*", "*", "*", "run.json")):   # of every project
+            r = worker._load(path) or {}
+            need |= {r.get("old"), r.get("new")}
+        repo = split_ref(self.p.service(service)["image"])[0]
+        for ref in docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", repo).split():
+            if split_ref(ref)[1].startswith("ownersupdate-") and ref not in need:
+                sh(["docker", "image", "rm", "--no-prune", ref])
+
     def forget(self, service, keep):
         """delete the folders of finished runs, except the newest `keep` that hold a copy"""
         with self.lock():
@@ -831,4 +880,5 @@ class Updater:
             gone = [r for r in runs if r not in full_ones[len(full_ones) - keep:]] if keep else runs
             for r in gone:
                 shutil.rmtree(r["folder"])
+            self._untag(service)
             return [r["folder"] for r in gone]

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- `local_image`: update a service whose image is built on this machine. Both images keep a name of their own, so the way back stays
+  open after the next build and after a prune. Such an image is never pulled.
+- `check_timeout`: a check may take longer than 60 seconds, for example the first question to a large database.
+
 ## 0.2.0
 
 - `trial` and `update --trial` (setting `trial`): the new version runs on a copy of the data first, in a network without a way out.

@@ -11,6 +11,8 @@ DEFAULTS = {
     "check": [],             # shell commands run inside the new container; each must end with 0
     "check_host": [],        # shell commands run on this machine
     "allow_unchecked": False,  # a service with data but no health check and no check is refused unless this is true
+    "check_timeout": 60,     # seconds one check or count may take
+    "local_image": False,    # the image is built on this machine: `to` names the new build, nothing is pulled
     "with": [],              # services whose data belongs to this one (its database): stopped, saved and put back together
     "skip": [],              # container paths that are not data, never saved and never put back
     "binds": [],             # host folders outside the project folder that may be saved and put back

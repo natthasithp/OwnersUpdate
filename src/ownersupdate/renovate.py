@@ -54,7 +54,8 @@ def config(projects, base=None):
     services = []
     for p in projects:
         for name in p.managed():
-            services.append((name, p.service(name)["image"], p.settings(name)))
+            if not p.settings(name)["local_image"]:          # built here: Renovate follows its Dockerfile, not this line
+                services.append((name, p.service(name)["image"], p.settings(name)))
     out = dict({"$schema": "https://docs.renovatebot.com/renovate-schema.json"}, **(base or {}))
     out["packageRules"] = rules(services) + list((base or {}).get("packageRules") or [])
     return out

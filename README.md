@@ -152,6 +152,8 @@ Under `services: <name>:`, or under `defaults:` for all.
 | `check` | none | commands run inside the new container |
 | `check_host` | none | commands run on this machine |
 | `allow_unchecked` | false | a service with data but no health check and no check is refused unless this is true |
+| `check_timeout` | 60 | seconds one check may take |
+| `local_image` | false | the image is built on this machine, see [Images you build yourself](#images-you-build-yourself) |
 | `with` | none | services whose data belongs to this one |
 | `dumps` | none | `name: {save, check, load}`, for a database that must keep running for others |
 | `skip` | none | container paths that are not data |
@@ -204,6 +206,16 @@ At every moment there is at least one complete copy that was checked.
 Each step is written down before it is done. A roll-back that is cut off by a full disk, a kill or a power cut has either
 not touched the data yet, or `ownersupdate continue` goes on where it stopped. The tests kill it before every single rename
 and check the data after going on, and after going back.
+
+## Images you build yourself
+Set `local_image: true`, build under a tag of your choice and name it: `ownersupdate update app --to app:latest`. Both images get a
+lasting name of their own (`app:ownersupdate-<id>`), which also goes into the image line of the compose file. So a next build may
+move `latest`, and `docker image prune` cannot take the way back. Nothing is pulled, the policy and the waiting days do not apply,
+and `forget` drops the names no kept run needs.
+
+A database that has its own backup (for PostgreSQL: pgBackRest or WAL archiving) can list its data path in `skip`. Then nothing is
+copied and the stop is short, but going back brings only the old **image** back, never the data. Use that only for steps the old
+version can read, such as a patch version.
 
 ## Renovate rules from the same policy
 

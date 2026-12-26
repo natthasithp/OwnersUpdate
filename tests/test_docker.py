@@ -249,3 +249,44 @@ def test_two_state_folders_do_not_run_at_once_and_no_docker_is_a_refusal(stack, 
     monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent.sock")
     assert up.update("app", NEW).exit_code == 2
     assert cli.main(["-f", str(stack.file), "--state", str(stack.state), "plan", "app"]) == 2
+
+
+def test_an_image_built_here(stack):
+    """`latest` moves with the next build; the old version must still come back, and nothing is pulled"""
+    repo = stack.name
+    ids = {}
+    try:
+        for tag, base in (("latest", OLD), ("next", NEW)):
+            assert sh("docker", "tag", base, "%s:%s" % (repo, tag)).returncode == 0
+            ids[tag] = sh("docker", "image", "inspect", "-f", "{{.Id}}", base).stdout.strip()
+        stack.write({"app": app("%s:latest" % repo)}, {"app": {}})
+        stack.up()
+        r = stack.updater().update("app", "%s:next" % repo)
+        assert r.status == "refused", r                      # says what to set when it is refused
+        stack.write({"app": app("%s:latest" % repo)}, {"app": {"local_image": True}})
+        up = stack.updater()
+        assert up.update("app", "%s:none" % repo).status == "refused"
+        assert up.drill("app").status == "passed"
+        r = up.update("app", "%s:next" % repo, trial=True)
+        assert r.status == "updated" and up.p.container("app")["Image"] == ids["next"], r
+        assert "image: %s:ownersupdate-" % repo in stack.file.read_text()
+        for tag in ("latest", "next"):                       # the next build took the names away
+            sh("docker", "image", "rm", "--no-prune", "%s:%s" % (repo, tag))
+        r = up.back("app")
+        assert r.status == "rolled back" and up.p.container("app")["Image"] == ids["latest"] and is_old(stack), r
+        up.forget("app", 0)
+        names = sh("docker", "image", "ls", "--format", "{{.Tag}}", repo).stdout.split()
+        assert len(names) == 1, names                        # only the one that runs
+        sh("docker", "rm", "-f", up.p.container("app")["Id"])
+        sh("docker", "image", "rm", "--no-prune", "%s:%s" % (repo, names[0]))
+        with pytest.raises(Exception, match="built here"):
+            up._there("%s:%s" % (repo, names[0]))
+    finally:
+        for n in sh("docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}", repo).stdout.split():
+            sh("docker", "image", "rm", "-f", "--no-prune", n)
+
+
+def test_a_slow_check(stack):
+    up = ready(stack, check=["sleep 3"], check_timeout=1)
+    r = up.update("app", NEW)
+    assert r.status in ("needs you", "rolled back") and "no answer within 1" in r.reason, r
