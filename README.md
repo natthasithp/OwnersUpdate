@@ -16,8 +16,8 @@ $ echo $?
 
 (Example output; the names are invented.)
 
-> **Early version (alpha).** An independent check of 0.1.0 found faults. They are fixed, but those fixes are proven only by our own
-> tests, not by a second independent check. This version has not yet done updates on a live system of ours. Run `drill` and `trial`
+> **Early version (alpha).** Independent checks of 0.1.0 and of a draft of 0.4.0 found faults. They are fixed, but those fixes are
+> proven only by our own tests, not by a second independent check. This version has not yet done updates on a live system of ours. Run `drill` and `trial`
 > for your service before you trust it with an update.
 
 Python 3.10 or newer on Linux, Docker with Compose v2. No Python dependencies. MIT licensed.
@@ -76,7 +76,7 @@ ownersupdate drill app                         # fire drill on a copy: does the 
 ownersupdate trial app --to example/app:4.2    # would this update work? tried on a copy
 ownersupdate list app                          # runs and their copies
 ownersupdate back app --yes                    # version and data as before the last update
-ownersupdate continue app                      # finish a run that was cut off
+ownersupdate continue app                      # finish a run that was cut off; without a name: every service that has one
 ownersupdate keep app                          # after a cut-off or failed run: stay on the new version
 ownersupdate forget app --keep 2               # delete old copies
 ```
@@ -87,7 +87,7 @@ other lines stay as they are. An image that comes from `extends` or a merged blo
 
 | Exit code | Meaning |
 |---|---|
-| 0 | updated, nothing to do, waiting (the release is too young), or a trial or drill that passed |
+| 0 | updated, gone `back`, nothing to do, waiting (the release is too young, or failed here before), or a trial or drill that passed |
 | 1 | not updated, or a trial or drill that failed; the old version is running with its data |
 | 2 | refused; nothing was touched |
 | 3 | needs you now: the output says what is left and what to type |
@@ -95,7 +95,8 @@ other lines stay as they are. An image that comes from `extends` or a merged blo
 ### Trial and drill: first on a copy
 
 `trial` starts the new version on a copy of your data and runs your checks there. If it fails, your service never saw the new
-version. `update --trial`, or `trial: true` in the settings, does this before every update and stops when it fails.
+version. An update does this first by itself when a copy is possible, and stops when it fails; when no copy is possible it says
+why and goes on without. `trial: true` never goes on without, `trial: false` or `update --no-trial` leaves it out.
 
 `drill` asks the other question: does the way back work? On the copy it starts the old version, updates it, lets the check fail
 on purpose, goes back, and looks whether the old version runs with the old data. Do it once before you trust a service to this
@@ -117,6 +118,42 @@ this backup can be used; the service is not stopped for it.
   and the memory for a second container meanwhile. When there is no room, it refuses first.
 - While it runs, the settings of the service, passwords included, lie in a file only you can read. It is deleted afterwards.
 
+### Cut off by a crash
+
+`ownersupdate continue` without a name finishes every run that was cut off; put it in a job at start-up, after Docker is
+up. The next `update` of that service does the same before anything else, and starts no new update that time.
+
+- Cut off before the new version was there: the old version is started again.
+- Cut off after that: people may have used the new version since, so **its data is never replaced without you**. When it runs and
+  passes the checks, it stays, with everything written meanwhile. Otherwise nothing is touched, the exit code is 3, and you
+  choose: `keep` or `back`.
+- Cut off while going back: that is finished when everything has stayed stopped since. Otherwise it asks you too.
+- `keep` that was cut off, or did not go well, is never turned around by itself.
+
+A version that failed here, also in a trial, is not tried again every night: the result is "waiting" until there is a newer one, you
+change the settings of that service, or you say `--again`.
+
+### A database that others use too: `dumps`
+
+```yaml
+    app:
+      dumps:
+        shop:                        # PostgreSQL
+          save: docker compose exec -T db pg_dump -U postgres -Fc shop
+          check: docker compose exec -T db pg_restore -l > /dev/null
+          load: docker compose exec -T db pg_restore -U postgres -d template1 --clean --if-exists --create --exit-on-error
+          list: docker compose exec -T db psql -U postgres -d shop -Atc "select table_schema, table_name, column_name, data_type
+            from information_schema.columns where table_schema not in ('pg_catalog', 'information_schema')"
+```
+
+For MariaDB: `mariadb-dump --single-transaction --routines --events --databases shop --add-drop-database` to save,
+`tail -n 1 | grep -q 'Dump completed'` to check, `mariadb` to load.
+
+Both put back the whole database `shop` and touch no other one. Without `--create` or `--add-drop-database`, a table that the new
+version made **stays behind** after going back. `list` finds that: its lines must be the same as before the update, or the result is
+"needs you", exit code 3. The commands run on this machine, in the folder you call `ownersupdate` from. Nothing else may be connected
+to that database while it is loaded.
+
 ### Counts that must not fall
 
 A new version can start well with half of the data gone. Say what to count:
@@ -128,7 +165,8 @@ A new version can start well with half of the data gone. Say what to count:
         rows: {in: db, run: "psql -U app -Atc 'select count(*) from orders'"}    # inside a service named in `with`
 ```
 
-The numbers are taken before the stop and again after the update. When one is lower, the update is rolled back.
+The numbers are taken before the stop and again after the update. When one is lower, the update is rolled back. A service that keeps
+data and has no `counts` gets a WARNING every time, because such a loss would not be noticed.
 If entries expire by themselves, as in a cache, allow that with `count_drop: 5` (percent).
 
 ### New releases wait three days
@@ -155,12 +193,12 @@ Under `services: <name>:`, or under `defaults:` for all.
 | `check_timeout` | 60 | seconds one check may take |
 | `local_image` | false | the image is built on this machine, see [Images you build yourself](#images-you-build-yourself) |
 | `with` | none | services whose data belongs to this one |
-| `dumps` | none | `name: {save, check, load}`, for a database that must keep running for others |
+| `dumps` | none | `name: {save, check, load, list}`, for a database that must keep running for others; `list` may be left out |
 | `skip` | none | container paths that are not data |
 | `binds` | none | folders outside the project folder that may be saved and put back |
 | `counts` | none | `name: command` that prints a number; it must not be lower after the update |
 | `count_drop` | 0 | by how many percent a count may fall all the same |
-| `trial` | false | try every update on a copy first |
+| `trial` | auto | try every update on a copy first: true, false, or auto (when a copy is possible) |
 | `trial_with` | none | services the copy needs besides `with`; they start there without data |
 | `neighbours` | project | which other containers must stay well: `project`, `host` or `none` |
 | `health_wait` | 240 | seconds to wait for a healthy container |
@@ -240,14 +278,14 @@ If you want something else, one of these may fit better:
 - **[What's Up Docker](https://github.com/getwud/wud)**, **[Komodo](https://github.com/moghtech/komodo)**: a web page for many machines.
 
 `ownersupdate` is **not** the first to put data back. Four others that do, as read in their source code in December 2026. We ran
-none of them:
+only the first one, with made-up data:
 
 | | [Belay](https://github.com/joel/belay) (joel) 0.1.1 | [Belay](https://github.com/El-Mundos/belay) (El-Mundos) 0.2.23 | [Parachute](https://github.com/KazzyAPI/parachute) 1.0.0 | [backup-tower](https://github.com/Hudint/backup-tower) | OwnersUpdate |
 |---|---|---|---|---|---|
-| Tries the update on a copy first | yes | not found | not found | not found | yes, if you ask for it |
+| Tries the update on a copy first | yes | not found | not found | not found | yes, when a copy is possible |
 | Looks at the backup before restoring | yes, reads the archive | no, errors of `tar` are ignored | yes, checksum and archive | yes, checksum | yes, every file |
 | Restores by | emptying, then unpacking | emptying, then unpacking | emptying, then unpacking | emptying, then unpacking | unpacking beside the data, comparing, renaming |
-| After a cut-off restore | starts it again by itself | data stays in its backup | has a recovery step | no way to go on found | `continue` |
+| After a cut-off restore | starts it again by itself | data stays in its backup | has a recovery step | no way to go on found | `continue`, or the next `update` |
 
 The two projects called Belay have nothing to do with each other. If you want a service that watches your containers by itself and
 tries each update on a copy, look at joel's. What this one adds: your data is not removed until its replacement is unpacked and compared, and

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0
+
+Some of these ideas come from [Belay](https://github.com/joel/belay) by joel; the code is our own.
+
+- **Changed:** an update is tried on a copy first by itself when a copy is possible (`trial: auto`). The service is then stopped twice,
+  shortly each time, and needs room for one more copy. `trial: false` or `--no-trial` brings the old behaviour back.
+- **Changed:** a version that failed here, also in a trial, is not tried again by itself: "waiting", exit code 0. `--again` tries it.
+- `continue` also finishes a run that was cut off after the new version had started: a new version that is well stays, with all that was
+  written since. When it is not well, nothing is touched and you choose. Without a name it does every service, for a job at start-up.
+- `update` finishes a run that was cut off instead of refusing, and starts no new update that time.
+- A docker command that outlives a killed run keeps the lock, so that nothing else starts beside it.
+- A WARNING when a service keeps data and has no `counts`, and when a dump has no `list`. In the JSON output: `warnings`.
+- `dumps`: `list` finds what a new version left behind after going back. A dump that was damaged since is not loaded. The README has
+  commands for PostgreSQL and MariaDB that leave nothing behind.
+- Fixed: going back could stop with "needs you" when the new version crashed and restarted all the time, because Docker cannot stop
+  or change a container in the middle of a restart. It is now tried again.
+- `keep` that was cut off or did not go well is never turned around by `continue`. An update that could not even start the old version
+  again no longer lets `continue` put the older copy over newer data.
+- `continue` asks first when a run was cut off before going back had begun: the new version may have taken in data since.
+
 ## 0.3.0
 
 - `local_image`: update a service whose image is built on this machine. Both images keep a name of their own, so the way back stays

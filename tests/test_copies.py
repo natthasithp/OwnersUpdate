@@ -47,6 +47,30 @@ def test_a_trial_that_fails_stops_the_update(stack):
     assert [x["kind"] for x in up.runs("app")] == ["trial"]
 
 
+def test_a_copy_is_tried_first_by_default_when_possible(stack):
+    up = ready(stack, trial="auto", check=["! grep -q written-by-new /data/log"])
+    before = up.p.container("app")["Id"]
+    r = up.update("app", NEW)
+    assert r.status == "failed" and "trial_with" in r.reason and up.p.container("app")["Id"] == before and is_old(stack), r
+    up.forget("app", 1)                                      # tidying up does not forget that
+    assert up.update("app", NEW).status == "waiting"         # and not again every night
+    stack.write({"app": app(privileged=True)}, {"app": {"trial": "auto"}})
+    stack.up()
+    r = stack.updater().update("app", NEW)
+    assert r.status == "updated" and any("not tried on a copy" in w and "privileged" in w for w in r.warnings), r
+
+
+def test_a_fault_of_docker_does_not_hold_a_version(stack, monkeypatch):
+    up = ready(stack, trial=True)
+
+    def fault(*a):
+        raise RuntimeError("docker hiccup")
+    monkeypatch.setattr(copies, "trial", fault)
+    assert up.update("app", NEW).status == "failed"
+    monkeypatch.undo()
+    assert up.update("app", NEW).status == "updated"
+
+
 def test_the_copy_has_no_way_out(stack, monkeypatch):
     stack.write({"app": app(ports=["127.0.0.1::80"], labels={"traefik.enable": "true"}, container_name=stack.name + "-named"),
                  "other": {"image": OLD, "command": ["sleep", "10000"], "init": True}},
@@ -142,7 +166,7 @@ def test_a_cut_off_trial_or_drill_is_cleaned_up(stack, cmd, where):
     up = ready(stack)
     killed(stack, where, signal.SIGKILL, cmd, "app", "--to", NEW)
     up = stack.updater()
-    assert "unfinished" in up.update("app", NEW).reason and "cut off" in up.back("app").reason and "never ran" in up.keep("app").reason
+    assert "cut off" in up.back("app").reason and "never ran" in up.keep("app").reason
     r = up.resume("app")
     assert r.status == "aborted" and is_old(stack) and not left(stack), r
     assert up.p.container("app")["HostConfig"]["RestartPolicy"]["Name"] == "always"

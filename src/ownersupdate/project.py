@@ -16,10 +16,11 @@ DEFAULTS = {
     "with": [],              # services whose data belongs to this one (its database): stopped, saved and put back together
     "skip": [],              # container paths that are not data, never saved and never put back
     "binds": [],             # host folders outside the project folder that may be saved and put back
-    "dumps": {},             # name -> {"save": cmd, "check": cmd, "load": cmd}, for a database that must keep running
+    "dumps": {},             # name -> {"save": cmd, "check": cmd, "load": cmd, "list": cmd or left out}, for a database that must
+                             # keep running; list names what is in it (its tables), to see that loading put back exactly that
     "counts": {},            # name -> command that prints a number, which must not be lower after the update
     "count_drop": 0,         # by how many percent a count may fall all the same
-    "trial": False,          # try every update on an isolated copy first
+    "trial": "auto",         # try every update on an isolated copy first: true, false, or "auto" (when a copy is possible)
     "trial_with": [],        # services the copy needs besides `with`; they start there without data
     "neighbours": "project",  # which other containers must stay well: "project", "host" or "none"
     "health_wait": 240, "steady": 30, "stop_wait": 60, "reserve_gb": 2,
@@ -32,11 +33,16 @@ NEVER = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/mnt", "/media"
          "/srv", "/sys", "/tmp", "/usr", "/var", "/var/lib", "/var/lib/docker", "/var/run", "/var/log")
 
 
+held = ()                    # the open lock files: a docker command that outlives a killed run keeps the lock until it ends
+
+
 class Refused(Exception):
     """Not started, or stopped before anything was changed."""
 
 
 def sh(args, timeout=900, **kw):
+    if args[0] == "docker":
+        kw.setdefault("pass_fds", held)
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kw)
     except FileNotFoundError as e:
@@ -175,13 +181,15 @@ class Project:
         if odd:
             raise Refused("unknown setting: %s" % ", ".join(sorted(odd)))
         for k, d in DEFAULTS.items():
-            if d is not None and (not isinstance(out[k], type(d)) or (type(d) is int and isinstance(out[k], bool))):
+            if k != "trial" and d is not None and (not isinstance(out[k], type(d)) or (type(d) is int and isinstance(out[k], bool))):
                 raise Refused("setting %s of %s must be a %s" % (k, service, type(d).__name__))
+        if not (isinstance(out["trial"], bool) or out["trial"] == "auto"):
+            raise Refused("setting trial of %s must be true, false or auto" % service)
         if out["policy"] not in POLICIES or out["neighbours"] not in ("project", "host", "none"):
             raise Refused("setting policy or neighbours of %s has an unknown value" % service)
         for n, d in out["dumps"].items():
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", n) or set(d) != {"save", "check", "load"}:
-                raise Refused("dump %s of %s needs save, check and load" % (n, service))
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", n) or set(d) - {"list"} != {"save", "check", "load"}:
+                raise Refused("dump %s of %s needs save, check and load, and may have list" % (n, service))
         for n, c in out["counts"].items():
             if not isinstance(c, str) and not (isinstance(c, dict) and set(c) == {"in", "run"} and c["in"] in [service] + out["with"]):
                 raise Refused("count %s of %s must be a command, or {in: a service of `with`, run: a command}" % (n, service))

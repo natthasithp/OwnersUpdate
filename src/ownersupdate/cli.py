@@ -28,7 +28,9 @@ def parser():
         c.add_argument("service", nargs="*", help="default: every service named in x-ownersupdate, one after the other")
         c.add_argument("--to", metavar="IMAGE", help="the new image; default is what the compose file says")
         if cmd == "update":
-            c.add_argument("--trial", action="store_true", help="try it on an isolated copy first")
+            c.add_argument("--trial", action=argparse.BooleanOptionalAction, help="try it on an isolated copy first (default: as the "
+                           "setting `trial` says)")
+            c.add_argument("--again", action="store_true", help="also a version that failed here before")
             c.add_argument("--security", action="store_true", help="this is a security fix: do not wait for its age")
     c = sub.add_parser("trial", help="try an update on an isolated copy; the service is stopped only while its data is copied")
     c.add_argument("service")
@@ -41,7 +43,10 @@ def parser():
                       ("keep", "after a cut-off or failed run: the new version with its data"),
                       ("back", "version and data as before the last update")):
         c = sub.add_parser(cmd, help=text)
-        c.add_argument("service")
+        if cmd == "continue":
+            c.add_argument("service", nargs="?", help="default: every service with a run that was cut off, for a job at start-up")
+        else:
+            c.add_argument("service")
         if cmd == "back":
             c.add_argument("--yes", action="store_true", help="yes, what was written since the update leaves the service "
                            "(it stays in the saved copy)")
@@ -70,7 +75,8 @@ def main(argv=None):
             print(json.dumps(r.asdict()), flush=True)
         else:
             print("%s: %s" % (r.service, r.status) + (" (%s -> %s)" % (r.old, r.new) if r.new else "")
-                  + ("\n  " + r.reason if r.reason else "") + ("\n  copies: " + r.folder if r.folder else ""), flush=True)
+                  + "".join("\n  WARNING: " + w for w in r.warnings) + ("\n  " + r.reason if r.reason else "")
+                  + ("\n  copies: " + r.folder if r.folder else ""), flush=True)
         return r.exit_code
     try:
         if a.cmd == "renovate":
@@ -86,7 +92,7 @@ def main(argv=None):
                 if a.cmd == "plan":
                     code = max(code, _plan(up, n, a))
                     continue
-                r = show(up.update(n, a.to, trial=a.trial or None, security=a.security))
+                r = show(up.update(n, a.to, trial=a.trial, security=a.security, again=a.again))
                 code = max(code, r)
                 if r in (1, 3):                              # one failure is enough for one round
                     break
@@ -111,6 +117,8 @@ def main(argv=None):
             return show(up.trial(a.service, a.to))
         if a.cmd == "drill":
             return show(up.drill(a.service, a.to, a.copy))
+        if a.cmd == "continue" and not a.service:
+            return max([show(r) for r in up.resume_all()], default=0)
         r = {"continue": up.resume, "keep": up.keep, "back": up.back}[a.cmd](a.service)
         code = show(r)
         return 0 if a.cmd == "back" and r.status == "rolled back" else code     # that is what was asked for
@@ -132,6 +140,8 @@ def _plan(up, name, a):
     if a.json:
         print(json.dumps(p))
     else:
+        for w in p["warnings"]:
+            print("%s: WARNING: %s" % (name, w))
         print("%s: %s -> %s\n  stopped and saved together with: %s\n  data: %s\n  dumps: %s\n  last drill: %s" % (
             name, p["old"], p["new"], ", ".join(p["with"]) or "nothing else",
             ", ".join("%s (%s)" % (m["path"], m["source"]) for m in p["mounts"]) or "none", ", ".join(p["dumps"]) or "none",

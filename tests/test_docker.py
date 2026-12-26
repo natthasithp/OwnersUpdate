@@ -9,7 +9,7 @@ import time
 import pytest
 from conftest import NEW, OLD, sh
 
-from ownersupdate import Updater, cli, worker
+from ownersupdate import Updater, cli, update, worker
 
 pytestmark = pytest.mark.docker
 
@@ -82,6 +82,205 @@ def test_the_database_of_a_service_goes_back_with_it(stack):
     stack.write({"db": db, "app": {"image": OLD, "command": ["sh", "-c", code], "init": True, "volumes": ["data:/shared"]}},
                 {"app": {"check": ["true"]}})
     assert "also writes to" in stack.updater().update("app", NEW).reason
+
+
+@pytest.mark.parametrize("cmd", ["resume", "update"])
+def test_a_good_version_cut_off_during_its_checks_keeps_what_people_wrote(stack, cmd):
+    up = ready(stack, counts={"lines": "wc -l < /data/log"}, steady=8)
+    killed(stack, "switching, started", signal.SIGKILL, "update", "app", "--to", NEW)
+    stack.run("app", "echo a new order >> /data/log")
+    before = up.p.container("app")
+    end = time.monotonic() + 60
+    while (r := getattr(stack.updater(), cmd)("app")).status == "refused" and time.monotonic() < end:
+        time.sleep(1)                                        # `docker compose up` of the killed run is still at work
+    now = up.p.container("app")
+    assert (r.status, r.exit_code) == ("updated", 0) and "keeps its data" in r.reason, r
+    assert (now["Id"], now["State"]["StartedAt"]) == (before["Id"], before["State"]["StartedAt"])     # never stopped for it
+    assert "a new order" in stack.run("app", "cat /data/log")
+
+
+def test_cut_off_before_the_new_version_was_there(stack, monkeypatch):
+    up = ready(stack)
+
+    def cut(run):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(up, "_up_and_check", cut)
+    with pytest.raises(KeyboardInterrupt):
+        up.update("app", NEW)
+    assert up.runs("app")[-1]["phase"] == "switching"
+    assert cli.main(["-f", str(stack.file), "--state", str(stack.state), "continue"]) == 1        # no name: all that were cut off
+    assert is_old(stack) and not stack.updater().resume_all() and up.runs("app")[-1]["phase"] == "aborted"
+    assert up.p.container("app")["HostConfig"]["RestartPolicy"]["Name"] == "always"
+
+
+def row(stack):
+    stack.run("app", "echo a new order >> /data/log")
+
+
+def has_row(stack):
+    return "a new order" in stack.run("app", "cat /data/log")
+
+
+def test_new_container_made_but_never_started(stack, monkeypatch):
+    """compose was cut off between `create` and `start`"""
+    up = ready(stack)
+
+    def cut(run):
+        r = sh("docker", "compose", "-f", str(stack.file), "create", "--force-recreate", "app")
+        assert r.returncode == 0, r.stderr
+        raise KeyboardInterrupt
+    monkeypatch.setattr(up, "_up_and_check", cut)
+    with pytest.raises(KeyboardInterrupt):
+        up.update("app", NEW)
+    assert up.p.container("app")["State"]["StartedAt"].startswith("0001")
+    r = stack.updater().resume("app")
+    assert r.status == "aborted" and is_old(stack), r
+    assert up.p.container("app")["HostConfig"]["RestartPolicy"]["Name"] == "always"
+
+
+def test_what_came_in_after_a_start_that_failed_is_kept(stack, monkeypatch):
+    """no backup, and the old version was too slow to come back: later it works again, and takes in data"""
+    up = ready(stack)
+
+    def bad(*a, **kw):
+        raise update.Broken("made to fail")
+    monkeypatch.setattr(up, "_start", bad)
+    monkeypatch.setattr(up, "_dump", bad)
+    r = up.update("app", NEW)
+    assert r.status == "needs you" and "does not start again" in r.reason, r
+    stack.up()
+    row(stack)
+    assert "never ran" in stack.updater().keep("app").reason and "no update" in stack.updater().back("app").reason
+    assert [x.status for x in stack.updater().resume_all()] == ["aborted"] and has_row(stack)
+
+
+@pytest.mark.parametrize("cut", ["not well", "killed"])
+def test_after_keep_nothing_goes_back_by_itself(stack, monkeypatch, cut):
+    up = ready(stack, check=["! grep -q written-by-new /data/log"])
+    real = up._up_and_check
+    monkeypatch.setattr(up, "_roll_back", lambda run: up._result(run, "needs you", "stuck"))
+    assert up.update("app", NEW).status == "needs you" and up.runs("app")[-1]["phase"] == "rolling back"
+
+    def killed_later(run):
+        real(run)
+        raise KeyboardInterrupt
+    if cut == "killed":
+        monkeypatch.setattr(up, "_up_and_check", killed_later)
+        with pytest.raises(KeyboardInterrupt):
+            up.keep("app")
+    else:
+        assert up.keep("app").status == "needs you"
+    row(stack)
+    for r in (stack.updater().resume("app"), stack.updater().resume_all()[0], stack.updater().update("app", NEW)):
+        assert r.status == "needs you" and "`keep` it, or go `back`" in r.reason and has_row(stack), r
+    assert stack.updater().back("app").status == "rolled back" and is_old(stack)
+
+
+def test_going_back_that_had_not_begun_asks_first(stack, monkeypatch):
+    up = ready(stack, check=["! grep -q written-by-new /data/log"])
+
+    def cut(run):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(up, "_roll_back", cut)
+    with pytest.raises(KeyboardInterrupt):
+        up.update("app", NEW)
+    assert up.runs("app")[-1]["phase"] == "rolling back"
+    row(stack)
+    for r in (stack.updater().update("app", NEW), stack.updater().resume("app")):
+        assert r.status == "needs you" and "taken in new data" in r.reason and has_row(stack), r
+    assert stack.updater().back("app").status == "rolled back" and is_old(stack)
+
+
+def test_one_service_in_trouble_does_not_stop_the_others(stack, monkeypatch):
+    up = ready(stack)
+    monkeypatch.setattr(up, "_up_and_check", lambda run: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        up.update("app", NEW)
+    new = stack.updater()
+    monkeypatch.setattr(new.p, "containers", lambda name: (_ for _ in ()).throw(RuntimeError("docker is not there yet")))
+    r = new.resume_all()
+    assert [x.status for x in r] == ["needs you"] and "not there yet" in r[0].reason
+    assert up.runs("app")[-1]["phase"] == "switching"        # nothing decided meanwhile
+    assert [x.status for x in stack.updater().resume_all()] == ["aborted"] and is_old(stack)
+
+
+def test_a_container_that_docker_cannot_change_for_a_moment(stack, monkeypatch):
+    """seen for real with a new version that crashed and restarted all the time: "Cannot update container" """
+    up, real, said = ready(stack, check=["! grep -q written-by-new /data/log"]), update.docker, []
+
+    def docker_(*a, **kw):
+        if a[:2] == ("update", "--restart=no") and up.runs("app")[-1]["phase"] == "rolling back" and len(said) < 2:
+            said.append(a)
+            raise RuntimeError("Cannot update container: runc did not terminate successfully")
+        return real(*a, **kw)
+    monkeypatch.setattr(update, "docker", docker_)
+    r = up.update("app", NEW)
+    assert r.status == "rolled back" and len(said) == 2 and is_old(stack), r
+
+
+def test_a_version_that_failed_is_not_tried_every_night(stack):
+    up = ready(stack, check=["! grep -q written-by-new /data/log"])
+    assert up.update("app", NEW).status == "rolled back"
+    before = up.p.container("app")["Id"]
+    r = up.update("app", NEW)
+    assert (r.status, r.exit_code) == ("waiting", 0) and "failed here" in r.reason and "--again" in r.reason, r
+    assert up.p.container("app")["Id"] == before
+    assert up.update("app", NEW, again=True).status == "rolled back"
+    text = stack.file.read_text()                            # another check: a reason to look again
+    stack.file.write_text(text.replace("! grep -q written-by-new /data/log", "true"))
+    assert stack.updater().update("app", NEW).status == "updated"
+
+
+def test_no_counts_is_said_loudly(stack, capsys):
+    ready(stack)
+    base = ["-f", str(stack.file), "--state", str(stack.state)]
+    cli.main(base + ["plan", "app"])
+    assert "WARNING: app keeps data but has no `counts`" in capsys.readouterr().out
+    cli.main(base + ["update", "app", "--to", NEW])
+    assert "WARNING: app keeps data but has no `counts`" in capsys.readouterr().out
+    text = stack.file.read_text()
+    stack.file.write_text(text.replace('"services": {"app": {', '"services": {"app": {"counts": {"lines": "wc -l < /data/log"}', 1))
+    assert not stack.updater().plan("app", NEW)["warnings"]
+
+
+def tables(stack, load, **more):
+    d = stack.dir / "db"
+    d.mkdir()
+    (d / "orders").write_text("one\n")
+    dump = {"save": "tar -cC %s ." % d, "check": "tar -t | grep -q orders", "load": load % {"d": d}, "list": "ls %s" % d}
+    dump.update(more)
+    stack.write({"app": {"image": OLD, "command": ["sleep", "10000"], "init": True}},
+                {"app": {"check_host": ["[ -e %s/tried ] || { touch %s/tags %s/tried; false; }" % (d, d, stack.dir)],
+                         "dumps": {"db": {k: v for k, v in dump.items() if v}}}}, ())
+    stack.file.write_text(stack.file.read_text().replace("%s/tried ]" % d, "%s/tried ]" % stack.dir))
+    stack.up()
+    return d
+
+
+def test_what_a_dump_leaves_behind_is_seen(stack):
+    d = tables(stack, "tar -xC %(d)s")
+    r = stack.updater().update("app", NEW)
+    assert r.status == "needs you" and "left behind: tags" in r.reason and (d / "tags").exists(), r
+    assert stack.updater().runs("app")[-1]["phase"] == "rolled back"
+    assert any("left behind: tags" in w for w in stack.updater().plan("app", NEW)["warnings"])         # said until the next update
+
+
+def test_a_dump_that_puts_back_exactly(stack):
+    d = tables(stack, "rm -rf %(d)s/*; tar -xC %(d)s")
+    r = stack.updater().update("app", NEW)
+    assert r.status == "rolled back" and os.listdir(d) == ["orders"], r
+
+
+def test_a_dump_without_list_is_warned_of_and_a_damaged_one_is_not_loaded(stack):
+    d = tables(stack, "rm -rf %(d)s/*; tar -xC %(d)s", list=None)
+    (stack.dir / "tried").touch()
+    r = stack.updater().update("app", NEW)
+    assert r.status == "updated" and any("has no `list`" in w for w in r.warnings) and any("counts" in w for w in r.warnings), r
+    (d / "orders").write_text("one\ntwo\n")
+    with open(os.path.join(r.folder, "db.before.dump"), "ab") as fh:
+        fh.write(b"x")
+    r = stack.updater().back("app")
+    assert r.status == "needs you" and "damaged" in r.reason and (d / "orders").read_text() == "one\ntwo\n", r
 
 
 def test_dumps_of_a_database_that_keeps_running(stack):
@@ -157,14 +356,20 @@ def test_broken_archive_is_noticed_before_the_data_is_touched(stack, monkeypatch
 
 
 def killed(stack, where, sig, *cmd):
-    """the real command line, cut off when run.json reaches a phase; then its helper is killed as well"""
+    """the real command line, cut off when run.json reaches a phase; then its helper is killed as well.
+    "switching, started": once the new version has written its first data"""
     p = subprocess.Popen([sys.executable, "-m", "ownersupdate", "-f", str(stack.file), "--state", str(stack.state), *cmd],
                          stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, start_new_session=True)
     for line in p.stderr:
-        if line.strip().endswith(where):
+        if line.strip().endswith(where.split(",")[0]):
             break
     else:
         raise AssertionError("never reached " + where)
+    if where == "switching, started":
+        end = time.monotonic() + 40
+        while time.monotonic() < end and sh("docker", "compose", "-f", str(stack.file), "exec", "-T", "app", "grep", "-q",
+                                            "written-by-new", "/data/log").returncode:
+            time.sleep(0.05)
     if where == "rolling back":
         end = time.monotonic() + 40
         box = "ownersupdate-%s-app" % stack.name
@@ -181,13 +386,10 @@ def killed(stack, where, sig, *cmd):
 @pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM])
 @pytest.mark.parametrize("where, verb, want", [
     ("stopping", "resume", "aborted"), ("rolling back", "resume", "rolled back"), ("switching", "back", "rolled back"),
-    ("switching", "keep", "needs you"), ("rolling back", "keep", "needs you")])
+    ("switching, started", "resume", "needs you"), ("switching", "keep", "needs you"), ("rolling back", "keep", "needs you")])
 def test_killed_and_continued(stack, where, verb, want, sig):
     up = ready(stack, check=["! grep -q written-by-new /data/log"])
     killed(stack, where, sig, "update", "app", "--to", NEW)
-    assert "unfinished" in stack.updater().update("app", NEW).reason
-    if where == "switching":
-        assert "keep" in stack.updater().resume("app").reason
     r = getattr(stack.updater(), verb)("app")
     assert r.status == want, r
     if want == "needs you":                                  # kept: the new version with its own data

@@ -36,7 +36,7 @@ class Stack:
 
     def write(self, services, settings=None, volumes=("data",)):
         doc = {"name": self.name, "services": services, "volumes": {v: {} for v in volumes},
-               "x-ownersupdate": {"defaults": {"steady": 1, "health_wait": 30, "stop_wait": 1, "reserve_gb": 0},
+               "x-ownersupdate": {"defaults": {"steady": 1, "health_wait": 30, "stop_wait": 1, "reserve_gb": 0, "trial": False},
                                   "services": settings or {}}}
         lines = ["name: " + self.name, "x-ownersupdate: " + json.dumps(doc["x-ownersupdate"]),
                  "volumes: " + json.dumps(doc["volumes"]), "services:"]
