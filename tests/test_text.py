@@ -6,7 +6,7 @@ import pytest
 
 from ownersupdate import cli, project, renovate
 from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref, step
-from ownersupdate.update import _born
+from ownersupdate.update import Result, _born
 
 
 def s(**kw):
@@ -167,3 +167,11 @@ def test_a_dollar_in_the_compose_file_reaches_the_command_once(monkeypatch):
     assert s["check"] == ["t ${A}"] and s["counts"] == {"n": "echo $(x)"}
     s = project.Project(["compose.yaml"], settings=mine).settings("a")          # given from Python: as it is
     assert s["check"] == ["t $${A}"]
+
+
+@pytest.mark.parametrize("cmd,status,code", [("back", "rolled back", 0), ("back", "needs you", 3), ("continue", "rolled back", 1)])
+def test_going_back_on_request_is_no_failure(cmd, status, code, monkeypatch):
+    up = type("Up", (), {"back": lambda s, n: Result(status, n), "resume": lambda s, n: Result(status, n), "keep": None})
+    monkeypatch.setattr(cli, "Project", lambda *a: None)
+    monkeypatch.setattr(cli, "Updater", lambda *a, **k: up())
+    assert cli.main([cmd, "web"] + (["--yes"] if cmd == "back" else [])) == code

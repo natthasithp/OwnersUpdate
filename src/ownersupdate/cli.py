@@ -9,7 +9,7 @@ from . import __version__, renovate
 from .project import Project, Refused
 from .update import Broken, Result, Updater
 
-HELP = """exit codes: 0 updated, nothing to do, waiting, or passed; 1 not updated or not passed, and the old version is running;
+HELP = """exit codes: 0 updated, nothing to do, waiting, passed, or gone `back`; 1 not updated or not passed, and the old version is running;
 2 refused; 3 needs you now"""
 
 
@@ -111,7 +111,9 @@ def main(argv=None):
             return show(up.trial(a.service, a.to))
         if a.cmd == "drill":
             return show(up.drill(a.service, a.to, a.copy))
-        return show({"continue": up.resume, "keep": up.keep, "back": up.back}[a.cmd](a.service))
+        r = {"continue": up.resume, "keep": up.keep, "back": up.back}[a.cmd](a.service)
+        code = show(r)
+        return 0 if a.cmd == "back" and r.status == "rolled back" else code     # that is what was asked for
     except Refused as e:
         return show(Result("refused", getattr(a, "service", None) and str(a.service) or "-", reason=str(e)))
     except KeyboardInterrupt:
