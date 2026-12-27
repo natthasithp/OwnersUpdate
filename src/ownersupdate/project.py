@@ -27,6 +27,7 @@ DEFAULTS = {
     "policy": "minor", "major_wait_days": 7, "minor_wait_days": 3, "patch_wait_days": 3,
     "security": None,        # host command; exit code 0 says: this is a security fix, do not wait
     "versions": None, "withdrawn": [],
+    "tags": None,            # host command that prints the tags of the image, one a line: a jump over several majors goes by each of them
 }
 POLICIES = ("all", "minor", "patch", "none")
 NEVER = ("/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/mnt", "/media", "/opt", "/proc", "/root", "/run", "/sbin",
@@ -111,6 +112,20 @@ def step(old_tag, new_tag):
     return "patch" if n >= 2 and a[:2] == b[:2] or n < 2 and a == b else "minor"
 
 
+def stops(old_tag, new_tag, tags, withdrawn=()):
+    """the versions to go by from old to new: the newest one of every major in between, spelled like the new one"""
+    a, b = numbers(old_tag), numbers(new_tag)
+
+    def spelling(tag):
+        return re.sub(r"\d+(\.\d+)*", lambda m: "." * m.group().count("."), tag, count=1)     # v1.2.3-alpine -> v..-alpine
+    out = {}
+    for t in tags:
+        n = numbers(t)
+        if n and a[0] < n[0] < b[0] and spelling(t) == spelling(new_tag) and t.lstrip("vV") not in withdrawn:
+            out[n[0]] = max(out.get(n[0], (n, t)), (n, t))
+    return [out[major][1] for major in sorted(out)]
+
+
 def policy_refusal(settings, old_tag, new_tag):
     """why the policy does not allow this step, or None"""
     pol = settings["policy"]
@@ -193,8 +208,9 @@ class Project:
         for n, c in out["counts"].items():
             if not isinstance(c, str) and not (isinstance(c, dict) and set(c) == {"in", "run"} and c["in"] in [service] + out["with"]):
                 raise Refused("count %s of %s must be a command, or {in: a service of `with`, run: a command}" % (n, service))
-        if out["security"] is not None and not isinstance(out["security"], str):
-            raise Refused("setting security of %s must be a command" % service)
+        for k in ("security", "tags"):
+            if out[k] is not None and not isinstance(out[k], str):
+                raise Refused("setting %s of %s must be a command" % (k, service))
         return out
 
     def managed(self):

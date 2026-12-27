@@ -52,6 +52,20 @@ def test_update_that_works(stack):
     assert r.status == "rolled back" and is_old(stack), r
 
 
+def test_over_two_majors_with_a_real_database(stack):
+    """Redis 6 to 8 by way of 7, each step with its own copy; the keys come along"""
+    stack.write({"app": {"image": "redis:6.2-alpine", "command": ["redis-server", "--appendonly", "yes"], "volumes": ["data:/data"]}},
+                {"app": {"check": ["redis-cli ping | grep -qx PONG"], "counts": {"keys": "redis-cli dbsize | tr -dc 0-9"}, "policy": "all",
+                         "major_wait_days": 0, "tags": "printf '6.2-alpine\\n7.2-alpine\\n7.4-alpine\\n8.6-alpine\\n'"}})
+    stack.up()
+    stack.run("app", "redis-cli set a 1; redis-cli set b 2")
+    up = stack.updater()
+    r = up.update("app", "redis:8.6-alpine")
+    assert r.status == "updated" and r.old.startswith("redis:6.2-alpine@") and r.new.startswith("redis:8.6-alpine@"), r.reason
+    assert [x["new"].split("@")[0] for x in up.runs("app")] == ["redis:7.4-alpine", "redis:8.6-alpine"]
+    assert stack.run("app", "redis-cli get b; redis-server --version | grep -c 'v=8.6'") == "2\n1"
+
+
 def test_failed_check_brings_version_and_data_back(stack):
     up = ready(stack, check=["! grep -q written-by-new /data/log"])
     r = up.update("app", NEW)

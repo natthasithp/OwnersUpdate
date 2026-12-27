@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- `tags`: a jump over several majors goes through the newest version of every major in between, one update after the other, each with its
+  own copy, check and way back. The first one that fails ends it, and the service stays on the last version that was well. Without this
+  setting nothing changes. The idea of going step by step comes from Palier; the code is our own.
+- README: who this is made for, and what it does every night on our own server.
+
 ## 0.4.0
 
 Some of these ideas come from [Belay](https://github.com/joel/belay) by joel; the code is our own.

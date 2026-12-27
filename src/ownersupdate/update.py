@@ -21,7 +21,7 @@ import time
 from dataclasses import asdict, dataclass, field
 
 from . import copies, project, worker
-from .project import NEVER, Refused, docker, full, inspect, policy_refusal, running, sh, split_ref, step, tail
+from .project import NEVER, Refused, docker, full, inspect, numbers, policy_refusal, running, sh, split_ref, step, stops, tail
 
 HELPER = os.environ.get("OWNERSUPDATE_HELPER") or (
     "python:3-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd")
@@ -474,8 +474,33 @@ class Updater:
                 r = self._resume(service)
                 r.reason = "an earlier run was cut off and is dealt with first, no new update this time: %s" % r.reason
                 return r
-            return self._update(service, to, trial=trial, security=security, again=again)
+            target, first = to or self.p.service(service)["image"], None      # the compose file changes on the way
+            for ref in self._stops(service, target):             # one update after the other, each with its own copy, check and way back
+                r = self._update(service, ref, trial=trial, security=security, again=again)
+                first = first or r.old
+                if r.status not in ("updated", "nothing to do"):     # it stays on the last version that was well
+                    r.reason = "on the way to %s, %s: %s" % (target, ref, r.reason)
+                    return r
+            r = self._update(service, target if first else to, trial=trial, security=security, again=again)
+            if r.status == "updated":
+                r.old = first or r.old
+            return r
         return self._locked(service, go)
+
+    def _stops(self, service, target):
+        """the images to go by when several majors lie between the present version and the new one (setting `tags`)"""
+        s = self.p.settings(service)
+        if not s["tags"] or s["local_image"]:
+            return []
+        repo, tag, _ = split_ref(target)
+        old = split_ref(self.p.container(service)["Config"]["Image"])[1]
+        a, b = numbers(old), numbers(tag)
+        if not a or not b or b[0] - a[0] < 2:
+            return []
+        r = sh(["sh", "-c", s["tags"]])
+        if r.returncode or not r.stdout.split():
+            raise Refused("`tags` names no versions, so the ones between %s and %s are not known: %s" % (old, tag, tail(r)))
+        return ["%s:%s" % (repo, t) for t in stops(old, tag, r.stdout.split(), s["withdrawn"])]
 
     def _locked(self, service, what):
         try:

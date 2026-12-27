@@ -5,8 +5,8 @@ import subprocess
 import pytest
 
 from ownersupdate import cli, project, renovate
-from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref, step
-from ownersupdate.update import Result, _born
+from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref, step, stops
+from ownersupdate.update import Result, Updater, _born
 
 
 def s(**kw):
@@ -39,6 +39,52 @@ def test_policy(policy, old, new, ok):
     ("8.6-alpine", "8.6-slim", "patch")])
 def test_step(old, new, want):
     assert step(old, new) == want
+
+
+TAGS = "latest 6 6.2 6.2-alpine 6.4-alpine 7 7.2-alpine 7.10-alpine 7.10.1-alpine 7.11-rc1-alpine 8-alpine 8.6-alpine 9.0-alpine v8.9 8.8-slim".split()
+
+
+@pytest.mark.parametrize("old, new, want", [
+    ("6.2-alpine", "9.0-alpine", ["7.10-alpine", "8.6-alpine"]), ("6.2-alpine", "8.6-alpine", ["7.10-alpine"]), ("7", "9.0-alpine", ["8.6-alpine"]),
+    ("5", "8", ["6", "7"]), ("7.2-alpine", "8.6-alpine", []), ("5.0.1", "8.0.0", [])])
+def test_the_versions_in_between(old, new, want):
+    assert stops(old, new, TAGS) == want
+
+
+def test_a_withdrawn_version_is_no_stop():
+    assert stops("6.2-alpine", "8.6-alpine", TAGS, ["7.10-alpine"]) == ["7.2-alpine"]
+
+
+@pytest.mark.parametrize("fails, tags, status, old, tried", [
+    (None, "echo 6.9 7.9 8.9 | tr ' ' '\\n'", "updated", "x:5.0", ["x:6.9", "x:7.9", "x:8.0"]),
+    ("x:7.9", "echo 6.9 7.9 8.9 | tr ' ' '\\n'", "rolled back", "x:6.9", ["x:6.9", "x:7.9"]),
+    (None, None, "updated", "x:5.0", ["x:8.0"]), (None, "exit 1", "refused", "", []), (None, "true", "refused", "", [])])
+def test_a_jump_over_several_majors_goes_step_by_step(monkeypatch, tmp_path, fails, tags, status, old, tried):
+    now, seen = ["x:5.0"], []
+
+    class P:
+        name, files = "p", [str(tmp_path / "compose.yaml")]
+
+        def settings(self, service):
+            return s(tags=tags)
+
+        def service(self, service):
+            return {"image": now[0]}
+
+        def container(self, service):
+            return {"Config": {"Image": now[0]}}
+
+    def one(self, service, to, **kw):
+        seen.append(to)
+        was = now[0]
+        if to != fails:
+            now[0] = to
+        return Result("rolled back" if to == fails else "updated", service, was, to, "check failed" if to == fails else "")
+    monkeypatch.setattr(Updater, "_update", one)
+    monkeypatch.setattr(Updater, "runs", lambda self, service: [])
+    r = Updater(P(), str(tmp_path)).update("app", "x:8.0")
+    assert (r.status, r.old, seen) == (status, old, tried), r
+    assert fails is None or r.reason == "on the way to x:8.0, x:7.9: check failed"
 
 
 @pytest.mark.parametrize("text, known", [

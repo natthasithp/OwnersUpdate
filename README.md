@@ -16,9 +16,12 @@ $ echo $?
 
 (Example output; the names are invented.)
 
+Built for a one-person company run with AI agents. It is shaped by how one owner really uses it every day; if you work the same way,
+it should fit you too.
+
 > **Early version (alpha).** Independent checks of 0.1.0 and of a draft of 0.4.0 found faults. They are fixed, but those fixes are
-> proven only by our own tests, not by a second independent check. This version has not yet done updates on a live system of ours. Run `drill` and `trial`
-> for your service before you trust it with an update.
+> proven only by our own tests, not by a second independent check. It has done the updates on our own server since December 2026, which is
+> a short time. Run `drill` and `trial` for your service before you trust it with an update.
 
 Python 3.10 or newer on Linux, Docker with Compose v2. No Python dependencies. MIT licensed.
 
@@ -211,6 +214,7 @@ Under `services: <name>:`, or under `defaults:` for all.
 | `patch_wait_days` | 3 | the same for a new patch version |
 | `security` | none | command on this machine; exit code 0 means: a security fix, do not wait |
 | `versions` | none | a Renovate `allowedVersions` value, for the Renovate rules |
+| `tags` | none | command on this machine that prints the image's tags, one a line, see [Several majors at once](#several-majors-at-once) |
 | `withdrawn` | none | versions never to install, for example ones the maker took back |
 
 ### From Python
@@ -254,6 +258,20 @@ and `forget` drops the names no kept run needs.
 A database that has its own backup (for PostgreSQL: pgBackRest or WAL archiving) can list its data path in `skip`. Then nothing is
 copied and the stop is short, but going back brings only the old **image** back, never the data. Use that only for steps the old
 version can read, such as a patch version.
+
+## Several majors at once
+
+Many programs can only migrate from the major version before. Say how the tags of the image are listed, and a jump over several majors
+goes through the newest version of each one in between:
+
+```yaml
+      policy: all
+      tags: "crane ls example/app"     # or `skopeo list-tags`, or anything that prints one tag a line
+```
+
+`5.1` to `8.0` is then three updates: `6.9`, `7.4`, `8.0`, each with its own copy, its own check and its own way back. Only tags spelled like
+the new one count (`8.0-alpine` goes by `7.4-alpine`, not by `7.4`). When one fails, that step is taken back and the service stays on the
+last version that was well. `back` goes back one step at a time.
 
 ## Renovate rules from the same policy
 
