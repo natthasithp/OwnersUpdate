@@ -23,7 +23,8 @@ def parser():
     p.add_argument("--state", help="folder for the backups (default ~/.local/state/ownersupdate)")
     p.add_argument("--json", action="store_true", help="one JSON object per result")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for cmd, text in (("plan", "say what an update would do; changes nothing"), ("update", "update, check, roll back if needed")):
+    for cmd, text in (("plan", "say which version an update would take now, what waits and why, and what it would do; changes nothing"),
+                      ("update", "update, check, roll back if needed")):
         c = sub.add_parser(cmd, help=text)
         c.add_argument("service", nargs="*", help="default: every service named in x-ownersupdate, one after the other")
         c.add_argument("--to", metavar="IMAGE", help="the new image; default is what the compose file says")
@@ -142,6 +143,9 @@ def _plan(up, name, a):
     else:
         for w in p["warnings"]:
             print("%s: WARNING: %s" % (name, w))
+        if p["waiting"]:
+            print("%s: %s: %s" % (name, "waiting" if p["next"] is None else "note", p["waiting"]))
+        print("%s: next: %s" % (name, p["next"] or ("nothing now" if p["waiting"] else "nothing, %s is what runs" % p["old"].split("@")[0])))
         print("%s: %s -> %s\n  stopped and saved together with: %s\n  data: %s\n  dumps: %s\n  last drill: %s" % (
             name, p["old"], p["new"], ", ".join(p["with"]) or "nothing else",
             ", ".join("%s (%s)" % (m["path"], m["source"]) for m in p["mounts"]) or "none", ", ".join(p["dumps"]) or "none",

@@ -74,7 +74,7 @@ services:
 Then:
 
 ```
-ownersupdate plan app                          # what would happen; changes nothing
+ownersupdate plan app                          # which version it would take now, what waits and why; changes nothing, pulls nothing
 ownersupdate update app --to example/app:4.2   # update, check, roll back if needed
 ownersupdate update app                        # the image the compose file names now
 ownersupdate drill app                         # fire drill on a copy: does the way back work?
@@ -118,13 +118,25 @@ this backup can be used; the service is not stopped for it.
 - A service that needs the internet or another service to start will fail its trial. Name what it needs in `with` (data copied
   too) or in `trial_with` (started without data).
 - `check` runs in the copy. `check_host` does not: on this machine it would look at the real service. An image without a shell
-  can only use `check_host`, so its trial shows no more than that the new version starts and stays up. A service with `dumps`
+  can use a [check from outside](#a-check-from-outside), which does run beside the copy. A service with `dumps`
   can be tried when they say [`in` which service](#a-database-that-others-use-too-dumps) they run.
 - With `together`, `migrate` or `convert` a trial also goes back again on the copy, and passes only when the old version runs there
   with the old data. `trial_back: true` does that for every service, `false` for none.
 - It needs Docker 28 or newer, room for one more copy and the data unpacked (a drill: three copies and twice the data unpacked),
   and the memory for a second container meanwhile. When there is no room, it refuses first.
 - While it runs, the settings of the service, passwords included, lie in a file only you can read. It is deleted afterwards.
+
+### A check from outside
+
+```yaml
+      check:
+        - {image: "curlimages/curl:8.11.1", run: "curl -fsS http://app:8080/health | grep -q ok"}
+```
+
+With `image`, the command runs in a container of its own, on the networks of the service: on the real one after an update, and beside the
+copy in a trial, whose network has no other way in. It reaches the service by its name in the compose file, or as `$$OWNERSUPDATE_HOST`,
+which is `127.0.0.1` for a service on the network of the machine. The image needs a shell; it is pulled once, before anything stops.
+Unlike `check_host` it does not go through this machine's ports, or a proxy in front.
 
 ### Cut off by a crash
 
@@ -176,6 +188,10 @@ that starts empty, and the dump is loaded there. What else an empty server needs
           copy: {save: pg_dumpall -U postgres --roles-only, load: psql -q -U postgres -f -}
 ```
 
+**When the database is in another compose project**, name both: `in: {project: shared, service: db}`. The copy then gets a `db` set up as in
+that project's own compose file, which must still be where its container was started from and say what runs. The service must reach the database
+by its name on a network, not by an address of this machine. Your real database runs on, as with every dump.
+
 Give that `db` a health check that only passes once it is really ready, for PostgreSQL `pg_isready -h localhost`.
 
 ### Programs of several containers
@@ -204,7 +220,9 @@ Web, workers and scheduler often run the same image and must change version toge
 ```
 
 - `together`: all of them are stopped, changed, started, checked and taken back as one. One that ran once and ended well (a set-up job)
-  only gets the new image line; it is not run again.
+  only gets the new image line; it is not run again. **Another image of the same program** may be among them, such as `shop-web:1.4` and
+  `shop-worker:1.4-gpu`, when both tags name the same version: each goes to its own tag of the new one, `1.5` and `1.5-gpu`. The age, `tags`
+  and `version` are those of the service that has the setting. Not with `local_image`.
 - `migrate`: run one after the other in a container of the new image, with the volumes and network of the service, after the copy and
   before anything of the new version starts. When one fails, all goes back. What they print is kept in the run's folder.
 - `caches`: started empty with every change of version, both ways. This is not a detail: with ERPNext 16's entries in its Redis, a restored
@@ -251,7 +269,8 @@ what our tests run with Traefik, node-exporter, SearXNG and Ollama
 - With the Docker socket, host rights or devices, a trial is not possible. `trial: auto` says so in its result and updates the real one at
   once, so the service is away until the check has passed or the old version is back.
 - **Only at certain hours:** this tool has no clock of its own. Give that service a line of its own in cron, `ownersupdate update proxy`.
-- Tags with a commit in them (`2026.12.26-b034a411c`) are followed by their date. Of several builds on one day it takes any one.
+- Tags with a commit in them (`2026.12.26-b034a411c`) are followed by their date. Of several builds on one day it takes the
+  one built last, as the registry says; when that cannot be asked, any one, and it says so.
 - A new image needs room beside the old one, and a model server's can have 9 GB: it asks for twice that before it pulls.
 
 ### Tools in another image, and no minor version skipped: Temporal
@@ -284,6 +303,8 @@ makers want every minor version taken in turn. This is what our tests run
   before anything stops, and `$OWNERSUPDATE_TAG` is the tag of the new version.
 - `steps: minor`: 1.30 to 1.33 is three updates, 1.31, 1.32 and 1.33, each the newest of its minor and each with its own trial, backup, check
   and way back. When `tags` lacks one in between, it refuses before the first step. With `follow` it takes the next minor only.
+- `steps: listed` is the same for a program that leaves out numbers: every minor that `tags` names is taken in turn, and one that was never
+  published is no gap. It trusts `tags`: a list that is cut short lets a minor be skipped.
 - The number of workflows falls by itself when Temporal deletes finished ones after their time. Count what does not, or allow it with
   `count_drop`.
 
@@ -319,7 +340,9 @@ A dump also makes every index new, so it may go from an Alpine image to a Debian
 - **Since PostgreSQL 18 the official image keeps its data somewhere else.** Set `PGDATA: /var/lib/postgresql/data` in `environment` once,
   before the first major, and keep your volume there. The image then also makes a volume without a name at `/var/lib/postgresql`, that is what
   `skip` is for. Without this, the comparison finds an empty server and nothing changes.
-- The server is down for the whole time, and it needs room: about four times the data next to Docker's volumes, more with a trial.
+- The server is down for the whole time, and it needs room. At the fullest moment there are two unpacked copies and a packed one beside the present
+  data: two to three times its size, plus 1 GB and `reserve_gb`; with a trial one unpacked and one packed copy more. How well the data packs is
+  known from the last backup; without one it is taken as not at all. When there is no room, nothing is stopped.
 - What other services write in the seconds between the start of the new version and the end of its checks is lost when it goes back.
 
 Another program can say the same itself, with `convert: {share: …, ready: …, run: …, compare: …}`; the keys are explained at the top of
@@ -335,8 +358,13 @@ Another program can say the same itself, with `convert: {share: …, ready: …,
 ```
 
 It takes the newest version of the **next** major that `policy`, `major_from` and `withdrawn` allow, never more than one major at a time. While
-that one has to wait, or after it failed here, it takes the newest version of the present major instead: a bad major does not hold
-back fixes. Only tags spelled like the present one count.
+that one has to wait, or after it failed here, it takes the newest version of the present major instead, and while that waits, the newest of the
+present minor: a new or bad version does not hold back fixes. Only tags spelled like the present one count.
+
+A version may have text before it (`release-1.2.3`, `RELEASE.2026-12-01T10-20-30Z`), and may be a date. The first number is the version. Text that
+names a system, a branch or a commit (`alpine3.20`, `main-12`, `sha-…`) says no version.
+
+`plan` shows which version it would take tonight and what it waits for. With `--json` that is `next`, `status` and `waiting`.
 
 A followed major waits `major_wait_days` from the day this tool first saw it, not from the date of its newest release: a program that
 releases every week would never be old enough otherwise. Its release itself then waits `minor_wait_days`.
@@ -365,7 +393,9 @@ your vulnerability scanner. It gets the two images in `OWNERSUPDATE_OLD` and `OW
 
 `major_from: 1` never takes an `x.0`: 19.0 waits until there is a 19.1.
 
-The age is the build date the image states. If it states none, the days count from when this tool first saw it. A rebuild of the
+The age is the build date the image states. It is asked from the registry, with `docker buildx imagetools`, **before anything is downloaded**, and
+only once for a version that has to wait, because each question counts as a pull there. Without buildx or an answer the image is pulled first,
+and also with `security`, whose command may want to look at it. If it states none, the days count from when this tool first saw it. A rebuild of the
 same tag does not wait: it is mostly there to bring fixes.
 
 ### Settings
@@ -376,19 +406,19 @@ Under `services: <name>:`, or under `defaults:` for all.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `check` | none | commands run inside the new container; `{in: worker, run: "…"}` for one of `together` or `with` |
+| `check` | none | commands run inside the new container; `{in: worker, run: "…"}` for one of `together` or `with`, `{image: …, run: …}` [from outside](#a-check-from-outside) |
 | `check_host` | none | commands run on this machine |
 | `allow_unchecked` | false | a service with data but no health check and no check is refused unless this is true |
 | `check_timeout` | 60 | seconds one check may take |
 | `local_image` | false | the image is built on this machine, see [Images you build yourself](#images-you-build-yourself) |
 | `with` | none | services whose data belongs to this one |
-| `together` | none | services on the same image that change version with this one |
+| `together` | none | services that change version with this one, on the same image or on another one of the same program |
 | `migrate` | none | commands run once with the new image, before the new version starts; `{image, run}` for one in another image |
 | `caches` | none | services that hold only a cache; they start empty with every change of version |
 | `convert` | none | how data gets over a major that cannot read the old files: `postgres`, or `{share, ready, run, compare, refuse}` |
 | `work_timeout` | 14400 | seconds one command of `migrate` or `convert` may take |
 | `renew_anonymous` | false | volumes without a name start empty with every version |
-| `dumps` | none | `name: {save, check, load, list, in, copy}`, for a database that must keep running for others; the last three may be left out |
+| `dumps` | none | `name: {save, check, load, list, in, copy}`, for a database that must keep running for others; the last three may be left out. `in`: a service, or `{project, service}` |
 | `skip` | none | container paths that are not data |
 | `binds` | none | folders outside the project folder that may be saved and put back |
 | `counts` | none | `name: command` that prints a number; it must not be lower after the update |
@@ -409,7 +439,7 @@ Under `services: <name>:`, or under `defaults:` for all.
 | `security` | none | command on this machine; exit code 0 means: a security fix, do not wait |
 | `versions` | none | a Renovate `allowedVersions` value, for the Renovate rules |
 | `tags` | none | command on this machine that prints the image's tags, one a line, see [Several majors at once](#several-majors-at-once) |
-| `steps` | major | `minor`: no minor version is skipped either, see [Temporal](#tools-in-another-image-and-no-minor-version-skipped-temporal); needs `tags` |
+| `steps` | major | `minor`: no minor version is skipped either; `listed`: none that `tags` names, see [Temporal](#tools-in-another-image-and-no-minor-version-skipped-temporal); needs `tags` |
 | `follow` | false | without `--to`: find the newest version in `tags`, see [New versions by themselves](#new-versions-by-themselves) |
 | `version` | none | command run in the image that prints its version, for images whose tag does not say it. `convert: postgres` knows its own |
 | `build` | none | command on this machine that builds `$OWNERSUPDATE_IMAGE` of version `$OWNERSUPDATE_TAG`, with `local_image` |

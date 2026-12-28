@@ -24,8 +24,8 @@ from dataclasses import asdict, dataclass, field
 
 from . import convert, copies, project, worker
 from .copies import DRILL
-from .project import (DEFAULTS, NEVER, Refused, candidates, docker, full, inspect, numbers, policy_refusal, running, sh, skipped, split_ref, step, stops, tail,
-                      too_early)
+from .project import (DEFAULTS, NEVER, Refused, builds, candidates, docker, full, inspect, numbers, policy_refusal, running, sh, skipped, split_ref,
+                      step, stops, tag_like, tail, too_early)
 
 HELPER = os.environ.get("OWNERSUPDATE_HELPER") or (
     "python:3-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd")
@@ -93,6 +93,11 @@ def _same(run):
     return [run["service"]] + run.get("together", [])
 
 
+def _image(run, name, side):
+    """the image of one service of a run, "old" or "new": those of `together` may have one of their own"""
+    return ((run.get("others") or {}).get(name) or run)[side]
+
+
 def _now():
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 
@@ -100,6 +105,8 @@ def _now():
 class Updater:
     only = None              # in a copy: the volumes that hold data; the others are empty stand-ins
     marked = None            # in a drill: the volumes the failed version left something in
+    refs = {}                # in a copy: the new images of services in `together` that have another one, as found outside
+    peek = False             # only looking (`plan`): not even a date is written down
 
     def __init__(self, project, state=None, log=lambda text: None):
         self.p, self.log = project, log
@@ -166,11 +173,45 @@ class Updater:
             raise Refused("Docker runs on another machine (%s); run this where the data is" % host.split("://")[0])
 
     def plan(self, service, to=None):
-        """What an update would do. Raises Refused with the reason when it would not start."""
+        """What an update would do now: which version it takes ("next", or None), and what waits and why ("waiting"). Changes nothing
+        and pulls nothing. Raises Refused with the reason when it would not start."""
+        self.peek = True
         try:
-            return self._plan(service, to)
+            if not to and self.p.settings(service)["follow"]:
+                r = self._follow(service, None, False, False)
+            else:
+                way = self._stops(service, to or self.p.service(service)["image"])
+                r = self._would(service, way[0] if way else to)
+            going = r.status == "would update"
+            return dict(self._plan(service, r.new if going else to), next=r.new if going else None,
+                        waiting=r.reason if r.status == "waiting" or going else "", status=r.status)
         except (RuntimeError, OSError) as e:
             raise Refused(str(e)) from e
+        finally:
+            self.peek = False
+
+    def _would(self, service, to, follow=False):
+        """what _update() would do with this version, as far as that can be known without pulling it"""
+        s, plan = self.p.settings(service), self._plan(service, to)
+        new = plan["new"]
+        repo, tag, digest = split_ref(new)
+        if s["local_image"]:
+            r = sh(["docker", "image", "inspect", "--format", "{{.Id}}", new])
+            same = r.stdout.strip() == plan["image_id"]
+            return Result("nothing to do" if same else "would update", service, plan["old"], new)
+        about = {} if digest else self._registry(new)
+        digest = digest or about.get("digest")
+        same = [(plan["image_id"], repo, digest)] + [(x["old"], split_ref(x["new"])[0], split_ref(x["new"])[2] or self._registry(x["new"]).get(
+            "digest")) for x in plan["others"].values() if digest in self._digests(plan["image_id"], repo)]
+        if all(d in self._digests(image, r) for image, r, d in same):
+            return Result("nothing to do", service, plan["old"], new)
+        why = digest and self._failed_before(service, "%s%s@%s" % (repo, ":" + tag if tag else "", digest), s, others=plan["others"])
+        why = why or self._too_young(plan, s, follow)
+        if why:
+            return Result("waiting", service, plan["old"], new, why)
+        known = about or not any(s[k + "_wait_days"] for k in ("major", "minor", "patch"))
+        return Result("would update", service, plan["old"], new, "" if known else "the registry does not say how old it is; that is "
+                      "looked at after the download, and it may have to wait")
 
     def _plan(self, service, to, drill=False):
         self._local()
@@ -184,10 +225,7 @@ class Updater:
         c = self.p.container(service)
         self._well(c, service)
         repo, tag, digest = split_ref(c["Config"]["Image"])
-        digests = {}
-        for d in inspect(c["Image"])[0].get("RepoDigests") or []:
-            digests.setdefault(full(d.split("@")[0]), d.split("@")[1])
-        digest = digest or digests.get(full(repo))
+        digest = digest or next(iter(self._digests(c["Image"], repo)), None)
         if s["local_image"]:
             old = self._own_name(repo, c["Image"])
             if sh(["docker", "image", "inspect", c["Image"]]).returncode:
@@ -206,7 +244,7 @@ class Updater:
         why = None if drill or s["local_image"] or self._asks(s) and not (numbers(tag) and numbers(ntag)) else policy_refusal(s, tag, ntag)
         if why:
             raise Refused(why)
-        together, jobs = self._together(s, c, repo)
+        together, jobs, others = self._together(s, c, repo, tag, new, drill, bool(to))
         group = {service: c}
         for w in together:
             group[w] = self.p.container(w)
@@ -218,18 +256,23 @@ class Updater:
         if drift:
             raise Refused("the compose file was changed and not applied yet (%s); run `docker compose up` first"
                           % ", ".join(drift[:6]))
-        for ref in (new, old):                               # both ways must be open before anything stops
-            self.p.set_image(service, ref, write=False, also=together + jobs)
+        both = {"old": old, "new": new, "others": others}
+        for side in ("new", "old"):                          # both ways must be open before anything stops
+            self.p.set_images({n: _image(both, n, side) for n in [service] + together + jobs}, write=False)
         r = sh(["docker", "image", "inspect", "--format", "{{.Id}}", old])
         if not s["local_image"] and (r.returncode or r.stdout.strip() != c["Image"]):
             raise Refused("the way back is not open: the old image %s is not on this machine under that name; pull it first" % old)
+        for n in set(others) & set(together):
+            r = sh(["docker", "image", "inspect", "--format", "{{.Id}}", others[n]["old"]])
+            if r.returncode or r.stdout.strip() != group[n]["Image"]:
+                raise Refused("the way back is not open: the old image %s is not on this machine under that name; pull it first" % others[n]["old"])
         gone = [f for n in group for f in self.p.missing_files(n)]
         if gone:
             raise Refused("the way back is not open: %s is not there any more, so the old version could not be started again"
                           % ", ".join(gone[:3]))
         for d in s["dumps"].values():
             if "in" in d:
-                self._well(self.p.container(d["in"]), d["in"])
+                self._well(self._box(d), d["in"] if isinstance(d["in"], str) else "%(service)s of %(project)s" % d["in"])
         for n in s["caches"]:
             x = self.p.container(n)
             self._well(x, n)
@@ -249,7 +292,7 @@ class Updater:
         last = [r for r in self.runs(service) if r.get("kind", "update") == "update" and r["phase"] != "aborted"][-1:]
         warnings += ["since going back on %s: %s" % (r["id"], x) for r in last if r["phase"] == "rolled back" for x in r.get("inexact", [])]
         drills = [r for r in self.runs(service) if r.get("kind") == "drill"]
-        return {"service": service, "old": old, "new": new, "with": s["with"], "together": together, "jobs": jobs, "caches": s["caches"],
+        return {"service": service, "old": old, "new": new, "with": s["with"], "together": together, "jobs": jobs, "others": others, "caches": s["caches"],
                 "mounts": mounts, "dumps": sorted(s["dumps"]),
                 "containers": {n: x["Id"] for n, x in group.items()}, "image_id": c["Image"], "warnings": warnings,
                 "restart": {n: _policy(x) for n, x in group.items()},
@@ -271,23 +314,47 @@ class Updater:
             raise Refused("`version` prints no version for %s: %s" % (tag or image_id, tail(r)))
         return found.group()
 
-    def _together(self, s, c, repo):
-        """the services of `together` that run, and those that ran once and ended well: of those only the image line changes"""
-        live, jobs = [], []
+    def _together(self, s, c, repo, tag, new, drill, asked):
+        """the services of `together` that run; those that ran once and ended well, of which only the image line changes; and those of
+        both that have another image than this service: name -> its old and its new one"""
+        live, jobs, others = [], [], {}
         for n in s["together"]:
-            if full(split_ref(self.p.service(n).get("image") or "")[0]) != full(repo):
-                raise Refused("%s is in `together` but has another image" % n)
             found, end = self.p.containers(n), time.monotonic() + 60
-            while any(_fresh(x) for x in found) and time.monotonic() < end:      # a job that may still be at work after a start
+            while self.only is None and any(_fresh(x) for x in found) and time.monotonic() < end:      # a job that may still be at work
                 time.sleep(1)
                 found = self.p.containers(n)
-            if not found or all(x["State"]["Status"] in ("created", "exited") and not x["State"]["ExitCode"] for x in found):
-                jobs.append(n)
+            job = not found or all(x["State"]["Status"] in ("created", "exited") and not x["State"]["ExitCode"] for x in found)
+            x = None if job else self.p.container(n)
+            (jobs if job else live).append(n)
+            theirs, ttag, digest = split_ref(x["Config"]["Image"] if x else self.p.service(n).get("image") or "")
+            if full(theirs) == full(repo) and full(split_ref(self.p.service(n).get("image") or "")[0]) == full(repo):
+                if x and x["Image"] != c["Image"]:
+                    raise Refused("%s is in `together` but runs another version" % n)
                 continue
-            if self.p.container(n)["Image"] != c["Image"]:
-                raise Refused("%s is in `together` but runs another version" % n)
-            live.append(n)
-        return live, jobs
+            if s["local_image"]:
+                raise Refused("%s is in `together` but has another image; with `local_image` all of them must run the same one" % n)
+            if not theirs or full(split_ref(self.p.service(n).get("image") or "")[0]) != full(theirs):
+                raise Refused("%s runs another image than the compose file names" % n)
+            if not numbers(tag) or numbers(ttag) != numbers(tag):
+                raise Refused("%s is in `together` with another image, so both tags must name the same version, not %s and %s" % (n, ttag, tag))
+            if x:
+                digests = self._digests(x["Image"], theirs)
+                if not (digest or digests):
+                    raise Refused("the running image of %s has no digest, so it could not be fetched again" % n)
+                digest = digest or digests[0]
+            old = "%s:%s%s" % (theirs, ttag, "@" + digest if digest else "")
+            ntag = split_ref(new)[1]
+            like = tag_like(ttag, tag, ntag) if ntag else None
+            if not like and not drill:
+                raise Refused("%s is in `together` with another image; which of its tags belongs to %s cannot be told from %s" % (n, new, ttag))
+            line = self.p.service(n)["image"]                # the compose file may already name it, with its digest
+            theirs_new = line if not asked and split_ref(line)[1] == like else "%s:%s" % (theirs, like)
+            others[n] = {"old": old, "new": self.refs.get(n) or (old if drill and ntag == tag else theirs_new)}
+        return live, jobs, others
+
+    @staticmethod
+    def _digests(image_id, repo):
+        return [d.split("@")[1] for d in inspect(image_id)[0].get("RepoDigests") or [] if full(d.split("@")[0]) == full(repo)]
 
     @staticmethod
     def _well(c, name):
@@ -500,9 +567,13 @@ class Updater:
         lost = [m["path"] for m in run["mounts"] if m["source"] not in there]
         if lost:
             return "the data of %s is not attached any more" % ", ".join(lost)
-        inside = [(service, x) if isinstance(x, str) else (x["in"], x["run"]) for x in s["check"]]
-        for name, cmd in inside + [(None, x) for x in s["check_host"]]:
-            r = sh((["docker", "exec", self.p.container(name)["Id"]] if name else []) + ["sh", "-c", cmd], timeout=s["check_timeout"])
+        for x in s["check"] + [{"host": True, "run": x} for x in s["check_host"]]:
+            x = {"in": service, "run": x} if isinstance(x, str) else x
+            cmd = x["run"]
+            if "image" in x:
+                r = self._from_outside(service, x["image"], cmd, s["check_timeout"])
+            else:
+                r = sh((["docker", "exec", self.p.container(x["in"])["Id"]] if "in" in x else []) + ["sh", "-c", cmd], timeout=s["check_timeout"])
             if r.returncode:
                 return "check failed: %s (exit code %d) %s" % (cmd, r.returncode, tail(r) if r.stderr or r.stdout else "")
         mine = {self.p.container(n)["Name"].lstrip("/") for n in group + run.get("caches", [])}
@@ -515,6 +586,22 @@ class Updater:
                 break
             time.sleep(10)
         return "other containers went down with it: %s" % ", ".join(sorted(down or waiting)) if down or waiting else None
+
+    def _from_outside(self, service, image, cmd, timeout):
+        """a check in a container of its own, on the networks of the service: the same on the real service and on a copy, whose
+        network has no other way in. $OWNERSUPDATE_HOST is the name the service answers to there"""
+        c, name = self.p.container(service), "ownersupdate-check-%s-%s" % (self.p.name, service)
+        mode = c["HostConfig"]["NetworkMode"]
+        nets = ["host"] if mode == "host" else sorted((c["NetworkSettings"].get("Networks") or {}))
+        if mode == "none" or mode.startswith("container:") or not nets:
+            raise Broken("a check with `image` needs a network of %s" % service)
+        sh(["docker", "rm", "-f", "-v", name])
+        try:
+            return sh(["docker", "run", "--rm", "--name", name, "--label", "ownersupdate=1", *["--network=" + n for n in nets],
+                       "-e", "OWNERSUPDATE_HOST=" + ("127.0.0.1" if mode == "host" else c["Name"].lstrip("/")),
+                       "--entrypoint", "sh", image, "-c", cmd], timeout=timeout)
+        finally:
+            sh(["docker", "rm", "-f", "-v", name])           # after a timeout it would go on
 
     # ------------------------------------------------------------ dumps of databases that keep running
     def _dump(self, run, label):
@@ -535,7 +622,17 @@ class Updater:
 
     def _where(self, d):
         """a dump's commands run on this machine, or in the container of the service named in `in`"""
-        return ["docker", "exec", "-i", self.p.container(d["in"])["Id"]] if "in" in d else []
+        return ["docker", "exec", "-i", self._box(d)["Id"]] if "in" in d else []
+
+    def _box(self, d):
+        """the container `in` names: of a service of this file, or of another compose project"""
+        if isinstance(d["in"], str):
+            return self.p.container(d["in"])
+        found = inspect(*docker("ps", "-aq", *["--filter=label=com.docker.compose." + x for x in (
+            "project=" + d["in"]["project"], "service=" + d["in"]["service"], "oneoff=False")]).split())
+        if len(found) != 1:
+            raise Refused("service %s of project %s has %d containers; exactly one is supported" % (d["in"]["service"], d["in"]["project"], len(found)))
+        return found[0]
 
     def _list(self, name, d):
         r = sh(self._where(d) + ["sh", "-c", d["list"]], stdin=subprocess.DEVNULL)
@@ -603,8 +700,9 @@ class Updater:
         r = sh(["sh", "-c", s["tags"]])
         if r.returncode or not r.stdout.split():
             raise Refused("`tags` names no versions: %s" % tail(r))
-        waits, now = [], numbers(old)
-        for t in candidates(s, old, r.stdout.split(), tag if numbers(tag) else old):
+        waits, now, tags = [], numbers(old), r.stdout.split()
+        for t in candidates(s, old, tags, tag if numbers(tag) else old):
+            t = t if s["local_image"] else self._last_built(service, repo, old, tag, t, tags, s, c)
             same = s["local_image"] and numbers(t) == now
             why = None if again or same else self._major_waits(service, old, t, s, security)
             if s["local_image"] and not (why or same or again):
@@ -615,7 +713,10 @@ class Updater:
                 continue
             if same:                                         # built here: the same version is not built again every night
                 break
-            r = self._update(service, "%s:%s" % (repo, t), trial=trial, security=security, again=again, follow=True)
+            if self.peek:
+                r = self._would(service, "%s:%s" % (repo, t), follow=True)
+            else:
+                r = self._update(service, "%s:%s" % (repo, t), trial=trial, security=security, again=again, follow=True)
             if r.status != "waiting":
                 r.reason = "; ".join([x for x in [r.reason] if x] + ["also: " + w for w in waits])
                 if r.status != "nothing to do" or not waits:
@@ -624,6 +725,73 @@ class Updater:
             waits.append(r.reason)
         here = c["Config"]["Image"]
         return Result("waiting" if waits else "nothing to do", service, here, here, "; ".join(waits))
+
+    def _last_built(self, service, repo, old, now, tag, tags, s, c):
+        """Of several builds of one version (2026.12.26-b034a411c) the one built last, as the registry says; `now` when none is newer
+        than what runs. When it does not say it for all of them, `tag` stays."""
+        same = builds(s, old, tag, tags)
+        if len(same) < 2:
+            return tag
+        dates = {t: _born(inspect(c["Image"])[0].get("Created")) if t == now else
+                 _born(self._registry("%s:%s" % (repo, t), service).get("created")) for t in same}
+        if None in dates.values():
+            self.log("%s: which build of %s is the newest is not known; taking %s" % (service, tag, tag))
+            return tag
+        return max(same, key=lambda t: (dates[t], t == now))
+
+    def _registry(self, ref, service=None):
+        """What the registry says about an image, without pulling it: {"digest", "created"}, or {} when it cannot be asked. With
+        `service` a date is asked for once and kept: for tags that name one build."""
+        path = os.path.join(self.state, self.p.name, "%s.dates.json" % service)
+        kept = (worker._load(path) or {}) if service else {}
+        if ref in kept:
+            return kept[ref]
+        r = sh(["docker", "buildx", "imagetools", "inspect", "--format", "{{json .}}", ref], timeout=120)
+        try:
+            said = json.loads(r.stdout)
+            digest, image = said["manifest"]["digest"], said.get("image") or {}
+            if "created" not in image and "rootfs" not in image:         # one for each platform
+                here = docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}")
+                image = image.get(here) or next((v for k, v in sorted(image.items()) if k.startswith(here + "/")), {})
+            out = {"digest": digest, "created": image.get("created")}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.log("the registry was not asked about %s: %s" % (ref, tail(r)))
+            return {}
+        if service and out["created"] and not self.peek:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            worker._write(path, dict(list(kept.items())[-200:], **{ref: out}))
+        return out
+
+    def _too_young(self, plan, s, follow=False):
+        """Why the new version has to wait, or None: asked before it is downloaded. None also when that cannot be known yet; _young()
+        looks at the image itself in any case. The answer is kept until the wait is over: each question counts as a pull."""
+        service, new = plan["service"], plan["new"]
+        repo, tag, digest = split_ref(new)
+        old = split_ref(plan["old"])[1]
+        if digest or s["local_image"] or s["security"] and not self.peek or not (numbers(tag) and numbers(old)):
+            return None
+        if self._asks(s):                                    # only when the tag says the same as the image
+            a, b = numbers(self._version(s, plan["image_id"], old)), numbers(old)
+            if a[:len(b)] != b[:len(a)]:
+                return None
+        early = too_early(s, old, tag)
+        kind = step(old, tag)
+        if early or not kind or not any(s[k + "_wait_days"] for k in ("major", "minor", "patch")):
+            return early
+        path = os.path.join(self.state, self.p.name, service + ".waits.json")
+        kept = worker._load(path) or {}
+        why = new in kept and self._young(plan, new, s, (old, tag), follow, kept[new])
+        if why:
+            return why
+        about = self._registry(new)
+        if not about:
+            return None
+        born = _born(about["created"]) or self._first_seen(service, about["digest"])
+        why = self._young(plan, new, s, (old, tag), follow, born)
+        if why and not self.peek:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            worker._write(path, dict(list(kept.items())[-20:], **{new: born}))
+        return why
 
     def _major_waits(self, service, old, new, s, security):
         """A new major that is followed waits `major_wait_days` from the night this tool first saw it: its newest release
@@ -644,12 +812,13 @@ class Updater:
         repo, tag, _ = split_ref(target)
         old = split_ref(self.p.container(service)["Config"]["Image"])[1]
         a, b = numbers(old), numbers(tag)
-        if not a or not b or (b[0] - a[0] < 2 if s["steps"] == "major" else not skipped(s, old, tag) and a[0] == b[0]):
+        if not a or not b or (b[0] - a[0] < 2 if s["steps"] == "major" else a[0] == b[0] and (b[:2] == a[:2] if s["steps"] == "listed" else not skipped(s, old, tag))):
             return []
         r = sh(["sh", "-c", s["tags"]])
         if r.returncode or not r.stdout.split():
             raise Refused("`tags` names no versions, so the ones between %s and %s are not known: %s" % (old, tag, tail(r)))
-        return ["%s:%s" % (repo, t) for t in stops(s, old, tag, r.stdout.split())]
+        tags, c = r.stdout.split(), self.p.container(service)
+        return ["%s:%s" % (repo, self._last_built(service, repo, old, old, t, tags, s, c)) for t in stops(s, old, tag, tags)]
 
     def _locked(self, service, what):
         try:
@@ -693,9 +862,20 @@ class Updater:
         """the new image, on this machine; -> (its lasting name, its id)"""
         if s["local_image"]:
             return self._built_here(plan)
-        if not drill:
-            self._image_room(plan["new"], s["reserve_gb"], plan["image_id"])
-        return self._pull(plan["new"])
+        out = None
+        for name, x in [(None, plan)] + sorted(plan["others"].items()):
+            if not drill:
+                self._image_room(x["new"], s["reserve_gb"], plan["image_id"] if name is None else x["old"])
+            ref, image_id = self._pull(x["new"])
+            if name is None:
+                out = ref, image_id
+            else:
+                x.update(new=ref, new_id=image_id)
+        return out
+
+    @staticmethod
+    def _unchanged(plan, new_id):
+        return new_id == plan["image_id"] and all(x["new_id"] == inspect(x["old"])[0]["Id"] for x in plan["others"].values())
 
     def _image_room(self, ref, reserve_gb, image_id):
         """Room for the new image, before it is pulled. Its size is guessed from the present one: asking the registry would
@@ -708,23 +888,26 @@ class Updater:
             raise Refused("not enough room to pull %s: %.1f GB free, %.1f GB needed (twice the present image, and %s GB reserve)" % (
                 ref, free / 1e9, want / 1e9 + reserve_gb, reserve_gb))
 
-    def _young(self, plan, new, s, versions=None, follow=False):
+    def _young(self, plan, new, s, versions=None, follow=False, born=None):
         """why this release has to wait, or None. versions: what the images themselves say, old and new. follow: the wait for a
-        major is over (_major_waits), so its newest release only waits like any other"""
+        major is over (_major_waits), so its newest release only waits like any other. born: when it was built, when it is not here yet"""
         versions = versions or (split_ref(plan["old"])[1], split_ref(new)[1])
         kind = step(*versions)
         kind = "minor" if follow and kind == "major" else kind
         days = s[kind + "_wait_days"] if kind else 0
         if not days:
             return None
-        if s["local_image"]:                                 # its date is that of the build here
+        early = born is not None
+        if early:
+            pass
+        elif s["local_image"]:                               # its date is that of the build here
             born = self._first_seen(plan["service"], "version " + versions[1])
         else:
             born = _born(inspect(new)[0].get("Created")) or self._first_seen(plan["service"], split_ref(new)[2])
         age = (time.time() - born) / 86400
         if age >= days:
             return None
-        if s["security"]:
+        if s["security"] and not early:
             r = sh(["sh", "-c", s["security"]], env=dict(os.environ, OWNERSUPDATE_OLD=plan["old"], OWNERSUPDATE_NEW=new))
             self.log("%s: security fix: %s" % (plan["service"], "no" if r.returncode else "yes, not waiting"))
             if not r.returncode:
@@ -732,11 +915,13 @@ class Updater:
         return "%s is %.1f days old; a new %s waits until it is %d days old (`--security` for a security fix)" % (
             new.split("@")[0], max(age, 0), kind, days)
 
-    def _failed_before(self, service, new, s, version=None):
+    def _failed_before(self, service, new, s, version=None, others=None):
         """why this very image (or this version, built here) is not tried again by itself, or None; changed settings are a reason
         to try again"""
         for r in reversed(self.runs(service)):
             same = r["new"] == new or version and s["local_image"] and r.get("to") == version and r.get("from") != version
+            if same and others and any((r.get("others") or {}).get(n, x)["new"] != x["new"] for n, x in others.items() if "@" in x["new"]):
+                continue                                     # one of the others is a newer build
             if same and r["phase"] in ("rolled back", "failed") and not r.get("tool_error") and r.get("kind") != "drill" and dict(
                     DEFAULTS, **(r.get("settings") or {})) == s:
                 return "%s failed here on %s (%s); waiting for a newer one, or say `--again`" % (
@@ -745,11 +930,14 @@ class Updater:
 
     def _first_seen(self, service, what):
         """when this tool first asked about this image, version or major"""
-        os.makedirs(os.path.join(self.state, self.p.name), mode=0o700, exist_ok=True)
         path = os.path.join(self.state, self.p.name, service + ".seen.json")
+        if not self.peek:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         seen = worker._load(path) or {}
         if what not in seen:
             seen[what] = time.time()
+            if self.peek:
+                return seen[what]
             worker._write(path, dict(sorted(seen.items(), key=lambda x: x[1])[-50:]))    # only the newest ones matter
         return seen[what]
 
@@ -757,15 +945,15 @@ class Updater:
         """-> (reference with digest, image id)"""
         if split_ref(ref)[2] and sh(["docker", "image", "inspect", ref]).returncode == 0:
             return ref, inspect(ref)[0]["Id"]
-        r = sh(["docker", "pull", "-q", ref], timeout=3600)
+        r = sh(["docker", "pull", ref], timeout=3600)
         if r.returncode:
             raise Refused("cannot pull %s: %s" % (ref, tail(r)))
         repo, tag, digest = split_ref(ref)
-        img = inspect(ref)[0]
-        digest = digest or next((d.split("@")[1] for d in img.get("RepoDigests") or [] if full(d.split("@")[0]) == full(repo)), None)
+        said = re.findall(r"^Digest: (sha256:[0-9a-f]{64})\s*$", r.stdout, re.M)
+        digest = digest or (said[-1] if said else None)      # not one of RepoDigests: one image can have several, older ones too
         if not digest:
-            raise Refused("%s has no digest" % ref)
-        return "%s%s@%s" % (repo, ":" + tag if tag else "", digest), img["Id"]
+            raise Refused("docker does not say which digest it pulled for %s: %s" % (ref, tail(r)))
+        return "%s%s@%s" % (repo, ":" + tag if tag else "", digest), inspect("%s@%s" % (repo, digest))[0]["Id"]
 
     def _new_run(self, plan, s, **more):
         try:
@@ -796,6 +984,17 @@ class Updater:
         why = None if drill is True or new_id == plan["image_id"] else skipped(s, *tags)
         if why:
             raise Refused(why)
+        if s["steps"] == "listed" and not drill and numbers(tags[0]) and numbers(tags[1]):       # what is left out, only `tags` knows
+            like, r = split_ref(plan["new"])[1], sh(["sh", "-c", s["tags"]])
+            if r.returncode or not r.stdout.split():
+                raise Refused("`tags` names no versions: %s" % tail(r))
+            between = stops(s, tags[0], like, r.stdout.split()) if numbers(like) else []
+            if between:
+                raise Refused("%s -> %s would skip %s, and `steps: listed` takes every minor version in turn" % (tags[0], tags[1], between[0]))
+        for x in s["check"]:                                 # here before anything stops
+            if isinstance(x, dict) and "image" in x and sh(["docker", "image", "inspect", x["image"]]).returncode:
+                self._image_room(x["image"], s["reserve_gb"], plan["image_id"])
+                self._pull(x["image"])
         plan["tools"] = []
         for m in s["migrate"]:                               # here before anything stops
             ref = None
@@ -817,11 +1016,14 @@ class Updater:
         s = self.p.settings(service)
         try:
             plan = self._plan(service, to, drill)
+            why = None if drill or security else self._too_young(plan, s, follow)
+            if why:
+                return Result("waiting", service, plan["old"], plan["new"], why, warnings=plan["warnings"])
             new, new_id = self._fetch(plan, s, drill)
-            if new_id == plan["image_id"] and not drill:
+            if self._unchanged(plan, new_id) and not drill:
                 return Result("nothing to do", service, plan["old"], new, warnings=plan["warnings"])
             versions = self._known(plan, s, new, new_id, drill)
-            why = None if drill or again else self._failed_before(service, new, s, versions[1])
+            why = None if drill or again else self._failed_before(service, new, s, versions[1], plan["others"])
             why = why or (None if drill else too_early(s, *versions))
             by_itself = s["local_image"] and not self._asks(s)       # built here and nothing says its version: no waiting
             why = why or (None if drill or security or by_itself else self._young(plan, new, s, versions, follow))
@@ -842,8 +1044,14 @@ class Updater:
                     r.reason = ("the trial on a copy: %s. (Does it fail only because the copy is cut off from everything? Name what it "
                                 "needs in `trial_with`, or set `trial: false`.)" % r.reason)
                     return r
-                plan = self.plan(service, to)                    # the service was stopped for the copy: look again
-                self._known(plan, s, new, new_id)
+                others = plan["others"]
+                try:
+                    plan = self._plan(service, to)               # the service was stopped for the copy: look again
+                    for n, x in plan["others"].items():
+                        x.update(new=others[n]["new"], new_id=others[n]["new_id"])
+                    self._known(plan, s, new, new_id)
+                except (RuntimeError, OSError) as e:
+                    raise Refused(str(e)) from e
         run = self._new_run(plan, s, kind="update", **({"side": "old"} if plan["convert"] else {}))
         folder, stop = run["folder"], bool(run["mounts"] or run["dumps"])
         os.makedirs(folder, mode=0o700)
@@ -889,7 +1097,7 @@ class Updater:
 
     # ------------------------------------------------------------ the new version's own tools, before anybody can use it
     def _set_images(self, run, side):
-        self.p.set_image(run["service"], run[side], also=run.get("together", []) + run.get("jobs", []))
+        self.p.set_images({n: _image(run, n, side) for n in _same(run) + run.get("jobs", [])})
 
     def _once_name(self, run):
         return "ownersupdate-once-%s-%s" % (self.p.name, run["service"])
@@ -901,6 +1109,7 @@ class Updater:
                 raise Broken("a conversion with other services")     # the settings do not allow it
             convert.carry(self, run)
             self._put_data(run, "new")
+            self._drop_converted(run)                        # it is the present data now, and going back saves that first
         for i, cmd in enumerate(s["migrate"]):
             files = None
             if not isinstance(cmd, str):                     # with another image, but as this service: its network, variables and volumes
@@ -934,11 +1143,11 @@ class Updater:
             try:
                 plan = self._plan(service, to)
                 new, new_id = self._fetch(plan, s)
-                if new_id != plan["image_id"]:
+                if not self._unchanged(plan, new_id):
                     self._known(plan, s, new, new_id)
             except (RuntimeError, OSError) as e:
                 raise Refused(str(e)) from e
-            if new_id == plan["image_id"]:
+            if self._unchanged(plan, new_id):
                 return Result("nothing to do", service, plan["old"], new)
             return self._trial(plan, s)
         return self._locked(service, go)
@@ -957,6 +1166,11 @@ class Updater:
                 kept = self._kept(service, copy) if copy else None
                 if kept:
                     plan.update({k: kept[k] for k in ("old", "with", "mounts")}, new=plan["new"] if to else kept["old"])
+                    for n, x in plan["others"].items():
+                        was = (kept.get("others") or {}).get(n)
+                        if was:
+                            x.update(old=was["old"], new=x["new"] if to else was["old"])
+                            self._pull(x["old"])
                     if s["local_image"]:
                         self._there(plan["old"])
                     else:
@@ -980,9 +1194,7 @@ class Updater:
 
     def _on_copy(self, run, s, work, n_copies, n_raw, source=None):
         """copy the data (the service is stopped for that and started again), then do `work` on the copy and remove it"""
-        copies.refuse(self.p, run)
-        if run["convert"]:
-            n_copies, n_raw = n_copies + 1, n_raw + 2        # the converted data packed, and both versions beside each other
+        copies.refuse(self, run)
         copies.sweep(run)
         os.makedirs(run["folder"], mode=0o700)
         try:
@@ -1050,14 +1262,8 @@ class Updater:
             except (OSError, ValueError, KeyError):
                 continue                                     # that run has no finished copy to learn the size from
         m = self._helper(run, "measure")
-        if not n_raw and run["convert"]:                     # next to the two of any update: both versions beside each other,
-            root = copies.docker_root()                      # the converted data packed, and unpacked beside the present data
-            same = os.stat(root).st_dev == os.stat(run["folder"]).st_dev
-            free, want = shutil.disk_usage(root).free, 3 * m["bytes"] + s["reserve_gb"] * 1e9 + (3 * ratio * m["bytes"] if same else 0)
-            if free < want:
-                raise Refused("not enough room on the disk of Docker's volumes to convert the data: %.1f GB free, %.1f GB needed" % (
-                    free / 1e9, want / 1e9))
-            n_copies += 1
+        if run["convert"]:
+            return self._room_to_convert(run, s, m, ratio, bool(n_raw))
         packed, reserve = n_copies * ratio * m["bytes"], s["reserve_gb"] * 1e9
         if n_raw:
             root, raw = copies.docker_root(), n_raw * m["bytes"]
@@ -1070,6 +1276,26 @@ class Updater:
         for what, free, want in need:
             if free < want:
                 raise Refused("not enough room on the disk of %s: %.1f GB free, %.1f GB needed" % (what, free / 1e9, want / 1e9))
+
+    @staticmethod
+    def _room_to_convert(run, s, m, ratio, trial):
+        """What lies on the disks at the fullest moment of a conversion. First the backup packed and both versions unpacked; then,
+        the old one gone, the converted data packed beside it and unpacked beside the present data. Going back needs no more: the
+        converted copy is gone by then. A trial has all of that once more beside its own copy of the data and the backup it came from."""
+        root, reserve = copies.docker_root(), s["reserve_gb"] * 1e9
+        packed, raw = ratio * m["bytes"], m["bytes"]
+        logs = 1e9                                           # what the new version writes beside the data while it is filled
+        more, copy = (1, 1) if trial else (0, 0)
+        if os.stat(root).st_dev == os.stat(run["folder"]).st_dev:
+            need = [("the backups and Docker's volumes", shutil.disk_usage(root).free, max(
+                (1 + more) * packed + (2 + copy) * raw + logs, (2 + more) * packed + (1 + copy) * raw))]
+        else:
+            need = [("the backups", m["free_backup"], (2 + more) * packed), ("Docker's volumes", shutil.disk_usage(root).free, (2 + copy) * raw + logs)]
+        if not trial and not (m["same_disk"] and len(need) == 1):
+            need.append(("the data", m["free_data"], raw + (2 * packed if m["same_disk"] else 0)))
+        for what, free, want in need:
+            if free < want + reserve:
+                raise Refused("not enough room on the disk of %s to convert the data: %.1f GB free, %.1f GB needed" % (what, free / 1e9, (want + reserve) / 1e9))
 
     def _abort(self, run, reason):
         """the new version never ran: start everything as it was"""
@@ -1132,7 +1358,6 @@ class Updater:
 
     def _switch(self, run, side):
         """version and data of one side, started and checked; the reason when it is not well"""
-        ref = run[side]
         self._set_images(run, side)
         if run["mounts"] or run["dumps"]:
             self._stopped(run)
@@ -1144,10 +1369,11 @@ class Updater:
             self._save(run, stopped=False)
             self._start(run, run["with"])
         self._empty_caches(run)
-        if self.p.settings(run["service"])["local_image"]:
-            self._there(ref)
-        elif sh(["docker", "image", "inspect", ref]).returncode:
-            self._pull(ref)
+        for ref in {_image(run, n, side) for n in _same(run)}:
+            if self.p.settings(run["service"])["local_image"]:
+                self._there(ref)
+            elif sh(["docker", "image", "inspect", ref]).returncode:
+                self._pull(ref)
         return self._up_and_check(run)
 
     def _roll_back(self, run):
@@ -1280,7 +1506,7 @@ class Updater:
             while True:
                 c = self.p.container(name)
                 health = (c["State"].get("Health") or {}).get("Status", "healthy")
-                if c["Image"] != inspect(run["new"])[0]["Id"]:
+                if c["Image"] != inspect(_image(run, name, "new"))[0]["Id"]:
                     return "another image runs than the one of this update"
                 if c["State"]["Status"] == "running" and health == "healthy":
                     break

@@ -256,6 +256,8 @@ def carry(up, run):
         if odd:
             raise Broken("after the conversion %d things are not as before: %s" % (len(odd), "; ".join(odd[:8])))
         stop("new")
+        docker("rm", "-f", "-v", box("old"))                 # room for the packed copy
+        docker("volume", "rm", *[m["source"] for m in old])
         up._helper(dict(run, mounts=new), "backup", "converted")
         up.log("%s: converting: %d lines about the data are the same as before" % (run["service"], len(was)))
     finally:

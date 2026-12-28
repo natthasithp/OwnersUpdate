@@ -8,13 +8,15 @@ import subprocess
 import tempfile
 
 DEFAULTS = {
-    "check": [],             # shell commands run inside the new container, or {"in": a service, "run": a command}; each must end with 0
+    "check": [],             # shell commands run inside the new container, or {"in": a service, "run": a command}, or {"image": one with
+                             # a client, "run": a command}: from outside, on the network of the service; each must end with 0
     "check_host": [],        # shell commands run on this machine
     "allow_unchecked": False,  # a service with data but no health check and no check is refused unless this is true
     "check_timeout": 60,     # seconds one check or count may take
     "local_image": False,    # the image is built on this machine: `to` names the new build, nothing is pulled
     "with": [],              # services whose data belongs to this one (its database): stopped, saved and put back together
-    "together": [],          # services that run the same image (workers, scheduler): they change version with this one, both ways
+    "together": [],          # services that change version with this one, both ways: on the same image, or on another image of the
+                             # same program whose tag names the same version
     "caches": [],            # services that hold nothing but a cache: they start empty with every change of version, both ways
     "migrate": [],           # shell commands run once with the new image, after the copy and before the new version starts; or
                              # {"image": another one, like a schema tool, with $OWNERSUPDATE_TAG for the new tag, "run": a command}
@@ -25,7 +27,8 @@ DEFAULTS = {
     "binds": [],             # host folders outside the project folder that may be saved and put back
     "dumps": {},             # name -> {"save": cmd, "check": cmd, "load": cmd, "list": cmd or left out}, for a database that must
                              # keep running; list names what is in it (its tables), to see that loading put back exactly that.
-                             # with "in": a service, they run inside its container, and a trial can load the dump into a copy;
+                             # with "in": a service, or {"project": another compose project, "service": one of it}, they run inside
+                             # its container, and a trial can load the dump into a copy;
                              # "copy": {"save": cmd, "load": cmd} carries what an empty server of the copy needs first (its users)
     "counts": {},            # name -> command that prints a number, which must not be lower after the update
     "count_drop": 0,         # by how many percent a count may fall all the same
@@ -39,7 +42,8 @@ DEFAULTS = {
     "versions": None, "withdrawn": [],
     "major_from": 0,         # a new major is taken from this minor version on: 1 never takes an x.0
     "tags": None,            # host command that prints the tags of the image, one a line: a jump over several majors goes by each of them
-    "steps": "major",        # or "minor": no minor version may be skipped either
+    "steps": "major",        # or "minor": no minor version may be skipped either; "listed": none that `tags` names, a number that
+                             # was never published does not count
     "follow": False,         # without --to: the newest of `tags` that the policy allows, one major at a time
     "version": None,         # command run in the image that prints its version, when the tag does not say (images built here)
     "build": None,           # host command that builds the image $OWNERSUPDATE_IMAGE (version $OWNERSUPDATE_TAG), with local_image
@@ -112,9 +116,26 @@ def full(repo):
     return repo if "." in first or ":" in first or first == "localhost" else "docker.io/" + repo
 
 
+# words before a number that is not the version of the program: of the system below it, or of a commit or a branch
+NO_VERSION = {"alpine", "debian", "ubuntu", "bookworm", "trixie", "bullseye", "ubi", "rhel", "centos", "fedora", "rocky", "alma", "ltsc", "windows",
+              "nanoserver", "sha", "git", "commit", "main", "master", "develop", "dev", "edge", "nightly", "latest", "pr", "branch", "snapshot"}
+DATE = r"\d{4}-\d\d-\d\d(?:T\d\d-\d\d-\d\dZ?)?(?![0-9A-Za-z])"
+
+
+def _where(tag):
+    """the place of the version in a tag, as (start, end), or None: 1.2.3-alpine, v1.2, release-1.2, RELEASE.2026-12-01T10-20-30Z"""
+    tag = tag or ""
+    m = re.match(r"[vV]?(%s|\d+(?:\.\d+)*)" % DATE, tag)
+    if not m:                                                # text first: only a whole number after it, not the start of a commit
+        m = re.match(r"[A-Za-z][A-Za-z._-]*?(%s|\d+(?:\.\d+)*(?![0-9A-Za-z]))" % DATE, tag)
+        if m and NO_VERSION & set(re.split(r"[^a-z]+", tag[:m.start(1)].lower())):
+            return None
+    return m.span(1) if m else None
+
+
 def numbers(tag):
-    m = re.match(r"^[vV]?(\d+(?:\.\d+)*)", tag or "")
-    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+    at = _where(tag)
+    return tuple(int(x) for x in re.findall(r"\d+", tag[at[0]:at[1]])) if at else None
 
 
 def step(old_tag, new_tag):
@@ -134,7 +155,20 @@ COMMIT = r"-(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}$"
 def spelling(tag):
     """how a tag is written, without its numbers: v1.2.3-alpine -> v..-alpine, and without the commit it was built from"""
     tag = re.sub(COMMIT, "-commit", tag)
-    return re.sub(r"\d+(\.\d+)*", lambda m: "." * m.group().count("."), tag, count=1)
+    a, b = _where(tag) or next((m.span() for m in re.finditer(r"\d+(\.\d+)*", tag)), (0, 0))
+    return tag[:a] + re.sub(r"\d+", "", tag[a:b]) + tag[b:]
+
+
+def tag_like(tag, old, new):
+    """the tag of another image of the same program, `tag` now, when this one goes from old to new; None when nothing says it"""
+    if tag == old or new == old:
+        return new if tag == old else tag
+    if not numbers(tag) or numbers(tag) != numbers(old) or not numbers(new):
+        return None
+    if spelling(tag) == spelling(old):
+        return new
+    (a, b), (c, d) = _where(tag), _where(new)
+    return None if re.search(COMMIT, tag) else tag[:a] + new[c:d] + tag[b:]
 
 
 def too_early(settings, old, new):
@@ -146,27 +180,28 @@ def too_early(settings, old, new):
 
 
 def _unit(settings, n):
-    """what may not be skipped: the major version, or with `steps: minor` major and minor; None when the tag does not say it"""
-    k = 2 if settings["steps"] == "minor" else 1
+    """what may not be skipped: the major version, or with `steps: minor` (or `listed`) major and minor; None when the tag does not say it"""
+    k = 1 if settings["steps"] == "major" else 2
     return n[:k] if len(n) >= k else None
 
 
 def skipped(settings, old, new):
     """why this step would leave out a minor version, or None (setting `steps`). Over a new major nobody can count them"""
     a, b = numbers(old), numbers(new)
-    if settings["steps"] != "minor" or new == old:
+    if settings["steps"] == "major" or new == old:
         return None
     if not (a and b and _unit(settings, a) and _unit(settings, b)):
-        return "`steps: minor` needs versions with a minor number, not %s -> %s" % (old, new)
-    if a[0] == b[0] and b[1] - a[1] > 1:
+        return "`steps: %s` needs versions with a minor number, not %s -> %s" % (settings["steps"], old, new)
+    if settings["steps"] == "minor" and a[0] == b[0] and b[1] - a[1] > 1:
         return "%s -> %s would skip %d.%d, and `steps` allows no minor version to be skipped" % (old, new, a[0], a[1] + 1)
     return None
 
 
 def candidates(settings, old, tags, like):
-    """the tags to try by themselves, best first: the newest of the next major, then the newest of the present one. Never more
-    than one major at a time (one minor, with `steps: minor`); `like`: a tag spelled the way the new one has to be"""
-    a, by = numbers(old), {}
+    """the tags to try by themselves, best first: the newest of the next major, then the newest of the present one, then the newest
+    of the present minor: a new minor that waits does not hold back the fixes for this one. Never more than one major at a time (one
+    minor, with `steps: minor` or `listed`); `like`: a tag spelled the way the new one has to be"""
+    a, by, fixes = numbers(old), {}, None
     if not a:
         raise Refused("`follow` needs to know the present version; %s does not say it, set `version`" % (old or "the tag"))
     for t in tags:
@@ -176,15 +211,26 @@ def candidates(settings, old, tags, like):
             continue
         if u and spelling(t) == spelling(like) and n >= a and not policy_refusal(settings, old, t) and not too_early(settings, old, t):
             by[u] = max(by.get(u, (n, t)), (n, t))
+            if len(a) > 1 and n[:2] == a[:2]:
+                fixes = max(fixes or (n, t), (n, t))
     now = _unit(settings, a)
     if not now:
-        raise Refused("`steps: minor` needs a present version with a minor number, not %s" % old)
+        raise Refused("`steps: %s` needs a present version with a minor number, not %s" % (settings["steps"], old))
     later = sorted(u for u in by if u > now)
-    return [by[u][1] for u in later[:1] + [now] if u in by]
+    out = [by[u][1] for u in later[:1] + [now] if u in by]
+    return out + ([fixes[1]] if fixes and fixes[1] not in out else [])
+
+
+def builds(settings, old, tag, tags):
+    """all tags of the version `tag` that differ from it only in the commit they were built from, itself included"""
+    if not re.search(COMMIT, tag):
+        return [tag]
+    return [tag] + sorted({t for t in tags if t != tag and numbers(t) == numbers(tag) and spelling(t) == spelling(tag)
+                           and re.search(COMMIT, t) and not policy_refusal(settings, old, t)})
 
 
 def stops(settings, old_tag, new_tag, tags):
-    """the versions to go by from old to new: the newest one of every major in between (with `steps: minor` of every minor),
+    """the versions to go by from old to new: the newest one of every major in between (with `steps: minor` or `listed` of every minor),
     spelled like the new one"""
     a, b = (_unit(settings, numbers(t)) for t in (old_tag, new_tag))
     out = {}
@@ -232,8 +278,9 @@ def _one_dollar(x):
 class Project:
     """one compose project, as `docker compose` itself reads it"""
 
-    def __init__(self, files=(), env_files=(), name=None, settings=None):
+    def __init__(self, files=(), env_files=(), name=None, settings=None, folder=None):
         self.files = [os.path.realpath(f) for f in files] or [self._default_file()]
+        self.folder = folder or os.path.dirname(self.files[0])
         self.env_files, self.name = [os.path.abspath(e) for e in env_files], name
         self.config = self.read()
         self.name = self.name or self.config["name"]
@@ -248,7 +295,7 @@ class Project:
 
     def compose(self, *args, files=None, timeout=900, **kw):
         cmd = ["docker", "compose"] + (["-p", self.name] if self.name else [])
-        cmd += ["--project-directory", os.path.dirname(self.files[0])]
+        cmd += ["--project-directory", self.folder]
         for f in files or self.files:
             cmd += ["-f", f]
         for e in self.env_files:
@@ -284,7 +331,11 @@ class Project:
         for n, d in out["dumps"].items():
             if not re.fullmatch(r"[A-Za-z0-9_-]+", n) or set(d) - {"list", "in", "copy"} != {"save", "check", "load"}:
                 raise Refused("dump %s of %s needs save, check and load, and may have list, in and copy" % (n, service))
-            if "in" in d and (d["in"] in group or d["in"] not in self.config["services"]):
+            if isinstance(d.get("in"), dict):
+                if set(d["in"]) != {"project", "service"} or not all(isinstance(x, str) and x for x in d["in"].values()):
+                    raise Refused("dump %s of %s: `in` must be a service of this file, or {project: another compose project, service: one of it}" % (
+                        n, service))
+            elif "in" in d and (d["in"] in group or d["in"] not in self.config["services"]):
                 raise Refused("dump %s of %s: `in` must be another service of this file, one that keeps running" % (n, service))
             if "copy" in d and ("in" not in d or set(d["copy"]) != {"save", "load"}):
                 raise Refused("dump %s of %s: `copy` needs `in`, and has save and load" % (n, service))
@@ -292,15 +343,17 @@ class Project:
             if not isinstance(c, str) and not (isinstance(c, dict) and set(c) == {"in", "run"} and c["in"] in group):
                 raise Refused("count %s of %s must be a command, or {in: a service of `with` or `together`, run: a command}" % (n, service))
         for c in out["check"]:
-            if not isinstance(c, str) and not (isinstance(c, dict) and set(c) == {"in", "run"} and c["in"] in group):
-                raise Refused("a check of %s must be a command, or {in: a service of `with` or `together`, run: a command}" % service)
+            if not isinstance(c, str) and not (isinstance(c, dict) and all(isinstance(x, str) for x in c.values()) and (
+                    set(c) == {"in", "run"} and c["in"] in group or set(c) == {"image", "run"})):
+                raise Refused("a check of %s must be a command, or {in: a service of `with` or `together`, run: a command}, or {image: an "
+                              "image, run: a command}" % service)
         for m in out["migrate"]:
             if not isinstance(m, str) and not (isinstance(m, dict) and set(m) == {"image", "run"} and all(isinstance(x, str) for x in m.values())):
                 raise Refused("`migrate` of %s must have commands, or {image: an image, run: a command}" % service)
-        if out["steps"] not in ("major", "minor"):
-            raise Refused("setting steps of %s must be major or minor" % service)
-        if out["steps"] == "minor" and not out["tags"] and not out["local_image"]:
-            raise Refused("%s: `steps: minor` needs `tags`, a command that prints the versions there are" % service)
+        if out["steps"] not in ("major", "minor", "listed"):
+            raise Refused("setting steps of %s must be major, minor or listed" % service)
+        if not out["tags"] and (out["steps"] == "listed" or out["steps"] == "minor" and not out["local_image"]):
+            raise Refused("%s: `steps: %s` needs `tags`, a command that prints the versions there are" % (service, out["steps"]))
         for k in ("security", "tags", "version", "build"):
             if out[k] is not None and not isinstance(out[k], str):
                 raise Refused("setting %s of %s must be a command" % (k, service))
@@ -336,20 +389,21 @@ class Project:
         return found[0]
 
     # ------------------------------------------------------------ the image line
-    def set_image(self, service, ref, write=True, also=()):
-        """Change the image lines of a service, and of those that run the same image (`also`), and nothing else: compose must
-        read the same settings before and after. write=False only finds out whether that can be done."""
-        before, names = self.read(), [service, *also]
-        if all(before["services"][n]["image"] == ref for n in names):
+    def set_images(self, refs, write=True):
+        """Change the image lines of these services ({name: reference}) and nothing else: compose must read the same settings before
+        and after. write=False only finds out whether that can be done."""
+        before = self.read()
+        refs = {n: ref for n, ref in refs.items() if before["services"][n]["image"] != ref}
+        if not refs:
             return
         want = copy.deepcopy(before)
-        for n in names:
+        for n, ref in refs.items():
             want["services"][n]["image"] = ref
         texts = {}
         for path in self.files:
             with open(path, encoding="utf-8", newline="") as fh:
                 texts[path] = fh.read()
-        for new in _edits(texts, [n for n in names if before["services"][n]["image"] != ref], ref):
+        for new in _edits(texts, refs):
             tmps = {}
             try:
                 for path in new:
@@ -368,7 +422,7 @@ class Project:
                     if os.path.exists(tmp):
                         os.remove(tmp)
         raise Refused("the image line of %s cannot be changed safely: write it out as `image: name:tag` in the service "
-                      "itself, not in something it extends or shares with services that are not in `together`" % ", ".join(names))
+                      "itself, not in something it extends or shares with services that are not in `together`" % ", ".join(refs))
 
     @staticmethod
     def _beside(path, text):
@@ -425,25 +479,25 @@ def _no_x(config):
     return {k: v for k, v in config.items() if not k.startswith("x-") or k == "x-ownersupdate"}
 
 
-def _edits(texts, names, ref):
+def _edits(texts, refs):
     """Ways to change the image of these services, likeliest first, each as {path: new text}; set_image() finds the right one.
     A service has its own image line, in the last file that names one, or takes it from a shared `x-...` block."""
     paths = list(reversed(texts))
     for start in range(len(paths)):
-        new, shared = {}, False
-        for n in names:
+        new, shared = {}, set()
+        for n, ref in refs.items():
             for path in paths[start:]:
                 text = _replace_image(new.get(path, texts[path]), n, ref)
                 if text is not None:
                     new[path] = text
                     break
             else:
-                shared = True
+                shared.add(ref)
         if new:
             yield new
-        if shared:
+        if len(shared) == 1:                                 # a block for two different images cannot be
             for path in paths:
-                for text in _shared_images(new.get(path, texts[path]), ref):
+                for text in _shared_images(new.get(path, texts[path]), *shared):
                     yield dict(new, **{path: text})
 
 

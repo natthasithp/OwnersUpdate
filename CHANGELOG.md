@@ -23,6 +23,18 @@ There was no release 0.6.0; what was meant for it is in this one.
 - Containers of a group are stopped side by side, no longer one after the other.
 - The start order (`depends_on`) is kept in a copy.
 - When containers do not start, the reason names them, also when Compose does not.
+- `plan` says which version an update would take now, and what waits and why; it pulls nothing. In JSON: `next`, `status`, `waiting`.
+- The age of a release is asked from the registry before anything is downloaded.
+- `follow` also takes the newest version of the present minor while a newer minor waits or has failed here.
+- `steps: listed` takes every minor version that `tags` names, for programs that leave out numbers.
+- Versions with text before them, and dates with dashes, are read (`release-1.2.3`, `RELEASE.2026-12-01T10-20-30Z`). With `policy: minor` such tags
+  were refused before; with `policy: all` every step counted as a new major.
+- Of several builds of one day, `follow` takes the one built last, not any one.
+- The digest that is written down is the one just pulled; an image with several digests could get an older one.
+- `together` may have services with another image of the same program.
+- `dumps` can say `in: {project, service}`: a trial then works with a database of another compose project.
+- A `check` with `image` looks from outside, on a copy too.
+- A new major of PostgreSQL needs less room: two to three times the data instead of up to six.
 - Going on after a crash also knows runs of 0.5.0. A version that failed under 0.5.0 stays known as failed.
 - Tests with real upgrades and forced failures of PostgreSQL, ERPNext, Temporal, Traefik, node-exporter, SearXNG and Ollama, on GitHub, every
   Monday with the newest versions of the first three.

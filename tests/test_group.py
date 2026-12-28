@@ -8,7 +8,7 @@ import sys
 import time
 
 import pytest
-from conftest import NEW, OLD, sh
+from conftest import NEW, OLD, Stack, sh
 from test_copies import left, started
 from test_docker import killed
 
@@ -352,3 +352,103 @@ def test_a_version_the_image_says_itself_is_held_to_the_policy(stack):
     up = database(stack, major_from=2)
     r = up.update("app", NEW)
     assert r.status == "waiting" and "first one taken is 2.2" in r.reason, r
+
+
+# ---------------------------------------------------------------- a database of another compose project
+@pytest.fixture
+def other(tmp_path):
+    """a database that several projects share: its own project, on a network that others may join"""
+    s = Stack(tmp_path / "other")
+    s.dir.mkdir()
+    db = dict(BOX, command=["sh", "-c", "cp /run/secrets/pw /db/pw; exec sleep 10000"], volumes=["db:/db"], environment={"MODE": "shared"},
+              healthcheck={"test": ["CMD", "test", "-e", "/db/pw"], "interval": "1s"}, secrets=["pw"], networks={"shared": {"aliases": ["store"]}})
+    s.write({"db": db}, volumes=("db",))
+    (s.dir / "pw").write_text("invented")
+    s.file.write_text(s.file.read_text() + "secrets: {pw: {file: ./pw}}\nnetworks: {shared: {name: %s-shared}}\n" % s.name)
+    s.up()
+    s.run("db", "echo rows > /db/shop")
+    yield s
+    s.down()
+
+
+def client(stack, other, **settings):
+    dump = {"in": {"project": other.name, "service": "db"}, "save": "cat /db/shop", "check": "grep -q .", "load": "cat > /db/shop", "list": "cat /db/shop"}
+    stack.write({"app": dict(BOX, command=["sleep", "10000"], networks=["shared"])}, {"app": dict(
+        {"dumps": {"shop": dump}, "check": ["ping -c1 -W2 store && ping -c1 -W2 db"], "trial": True}, **settings)}, ())
+    stack.file.write_text(stack.file.read_text() + "networks: {shared: {name: %s-shared, external: true}}\n" % other.name)
+    stack.up()
+    return stack.updater()
+
+
+def test_a_trial_with_the_database_of_another_project(stack, other):
+    up = client(stack, other)
+    box = up._box(up.p.settings("app")["dumps"]["shop"])
+    seen, real = [], copies.build
+
+    def build(u, run, source, side):
+        copy, mine = real(u, run, source, side)
+        seen.append(sh("docker", "exec", copy.p.container("other-%s-db" % other.name)["Id"], "cat", "/db/shop", "/db/pw").stdout)
+        return copy, mine
+    copies.build = build
+    try:
+        r = up.update("app", NEW)
+    finally:
+        copies.build = real
+    assert r.status == "updated" and [x["kind"] for x in up.runs("app")] == ["trial", "update"], r
+    assert seen == ["rows\ninvented"] and not left(stack)
+    assert up._box(up.p.settings("app")["dumps"]["shop"])["State"]["StartedAt"] == box["State"]["StartedAt"]        # the real one ran on
+    assert up.drill("app").status == "passed"
+    other.run("db", "echo more >> /db/shop")
+    assert up.back("app").status == "rolled back" and other.run("db", "cat /db/shop") == "rows"
+
+
+def test_a_database_that_cannot_be_set_up_again_is_refused(stack, other):
+    up = client(stack, other)
+    text = other.file.read_text()
+    other.file.write_text(text.replace("\"MODE\": \"shared\"", "\"MODE\": \"changed\""))
+    r = up.update("app", NEW)
+    assert r.status == "refused" and "environment MODE" in r.reason, r
+    other.file.rename(other.dir / "gone")
+    r = up.update("app", NEW)
+    (other.dir / "gone").rename(other.file)
+    other.file.write_text(text)
+    assert r.status == "refused" and "is not here" in r.reason and up.p.container("app")["Config"]["Image"] == OLD, r
+
+
+# ---------------------------------------------------------------- a check from outside
+def web(stack, check, **settings):
+    """a service that says its version to whoever connects"""
+    serve = "while :; do nc -l -p 8080 < /etc/alpine-release; done"
+    stack.write({"app": dict(BOX, command=["sh", "-c", serve])}, {"app": dict({"check": check}, **settings)}, ())
+    stack.up()
+    return stack.updater()
+
+
+def test_a_check_from_outside_works_on_a_copy(stack):
+    """it sees the copy, not the real service: by the name of the service and by $OWNERSUPDATE_HOST"""
+    look = "nc -w 3 %%s 8080 < /dev/null | grep -q '^%s'" % NUMBER
+    up = web(stack, [{"image": OLD, "run": look % "app"}, {"image": OLD, "run": "sleep 1; " + look % "$$OWNERSUPDATE_HOST"}], trial=True)
+    r = up.update("app", NEW)
+    assert r.status == "updated" and [x["kind"] for x in up.runs("app")] == ["trial", "update"], r
+    assert not sh("docker", "ps", "-aq", "--filter", "name=ownersupdate-check-" + stack.name).stdout
+
+
+def test_a_check_from_outside_that_fails_or_hangs(stack):
+    up = web(stack, [{"image": OLD, "run": "! nc -w 3 app 8080 < /dev/null | grep -q '^%s'" % NUMBER}], trial=True)
+    before = up.p.container("app")["Id"]
+    r = up.update("app", NEW)
+    assert r.status == "failed" and "check failed" in r.reason and up.p.container("app")["Id"] == before, r       # only the copy saw it
+    up = web(stack, [{"image": OLD, "run": "! nc -w 1 app 8080 < /dev/null | grep -q '^%s' || sleep 1000" % NUMBER}], check_timeout=3)
+    r = up.update("app", NEW)
+    assert r.status == "rolled back" and "sleep 1000" in r.reason and "no answer within 3 s" in r.reason and not sh("docker", "ps", "-aq", "--filter", "name=ownersupdate-check-" + stack.name).stdout, r
+    up = web(stack, [{"image": "alpine:no-such-tag", "run": "true"}])
+    r = up.update("app", NEW)
+    assert r.status == "refused" and "no-such-tag" in r.reason, r
+
+
+def test_a_check_from_outside_on_the_network_of_the_machine(stack):
+    stack.write({"app": dict(BOX, command=["sleep", "10000"], network_mode="host")}, {"app": {"check": [
+        {"image": OLD, "run": "[ $$OWNERSUPDATE_HOST = 127.0.0.1 ]"}]}}, ())
+    stack.up()
+    r = stack.updater().update("app", NEW)
+    assert r.status == "updated", r

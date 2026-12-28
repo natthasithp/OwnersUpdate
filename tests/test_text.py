@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from ownersupdate import cli, project, renovate
+from ownersupdate import cli, project, renovate, update
 from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref, step, stops
 from ownersupdate.update import Result, Updater, _born
 
@@ -252,7 +252,12 @@ def test_going_back_on_request_is_no_failure(cmd, status, code, monkeypatch):
     ("2026.12.25-06c57d66c", "2026.12.24-aaaaaaa11 2026.12.25-06c57d66c 2026.12.25-f37dc91c1 2026.12.26-b034a411c latest 2026.12.27", {},
      ["2026.12.26-b034a411c"]),
     ("2026.12.25-06c57d66c", "2026.12.25-06c57d66c 2026.12.25-f37dc91c1", {}, ["2026.12.25-06c57d66c"]),
-    ("2026.12.31-06c57d66c", "2027.1.2-f37dc91c1", {"policy": "minor"}, [])])
+    ("2026.12.31-06c57d66c", "2027.1.2-f37dc91c1", {"policy": "minor"}, []),
+    ("1.30.4", "1.30.4 1.30.9 1.31.0 1.31.2 2.0.1", {}, ["2.0.1", "1.31.2", "1.30.9"]),              # the last one: while the others wait
+    ("1.30.4", "1.30.9 1.32.1 1.34.0 2.1.0", {"steps": "listed"}, ["1.32.1", "1.30.9"]),
+    ("release-1.2.3", "release-1.2.4 1.2.5 beta-1.2.6 release-1.10.0", {}, ["release-1.10.0", "release-1.2.4"]),
+    ("RELEASE.2026-09-07T16-13-09Z", "RELEASE.2026-09-07T16-13-09Z RELEASE.2026-10-01T01-02-03Z RELEASE.2026-10-01T01-02-04Z latest", {"policy": "minor"},
+     ["RELEASE.2026-10-01T01-02-04Z", "RELEASE.2026-09-07T16-13-09Z"])])
 def test_the_versions_to_try_by_themselves(old, tags, more, want):
     assert project.candidates(s(**more), old, tags.split(), old) == want
 
@@ -269,11 +274,12 @@ def test_an_early_major_is_not_taken():
 
 @pytest.mark.parametrize("bad, why", [
     ({"together": ["b"], "with": ["b"]}, "only once"), ({"convert": "oracle"}, "must be `postgres`"), ({"convert": {"run": "x"}}, "or have"),
-    ({"convert": "postgres", "with": ["b"]}, "cannot go with"), ({"follow": True}, "needs `tags`"), ({"steps": "minor"}, "needs `tags`"), ({"steps": "patch"}, "major or minor"),
+    ({"convert": "postgres", "with": ["b"]}, "cannot go with"), ({"follow": True}, "needs `tags`"), ({"steps": "minor"}, "needs `tags`"), ({"steps": "patch"}, "major, minor or listed"), ({"steps": "listed", "local_image": True}, "needs `tags`"),
     ({"migrate": [{"run": "x"}]}, "`migrate` of"), ({"build": "x"}, "`build` needs"),
     ({"dumps": {"d": {"save": "x", "check": "x", "load": "x", "in": "gone"}}}, "another service"),
     ({"dumps": {"d": {"save": "x", "check": "x", "load": "x", "copy": {"save": "x", "load": "x"}}}}, "`copy` needs `in`"),
-    ({"check": [{"in": "gone", "run": "x"}]}, "a check of a"), ({"trial_back": 3}, "true, false or auto"), ({"together": "b"}, "must be a list")])
+    ({"check": [{"in": "gone", "run": "x"}]}, "a check of a"), ({"check": [{"image": "x"}]}, "a check of a"),
+    ({"dumps": {"d": {"save": "x", "check": "x", "load": "x", "in": {"project": "p"}}}}, "another compose project"), ({"trial_back": 3}, "true, false or auto"), ({"together": "b"}, "must be a list")])
 def test_settings_that_do_not_fit(monkeypatch, bad, why):
     monkeypatch.setattr(project.Project, "read", lambda self: {"name": "p", "services": {"a": {}, "b": {}}})
     with pytest.raises(Refused, match=why.replace("(", "\\(")):
@@ -293,3 +299,69 @@ def test_the_erpnext_settings_of_the_readme_are_the_ones_tested():
     here = pathlib.Path(__file__).parent
     block = (here / "erpnext" / "compose.yaml").read_text().split("from here\n")[1].split("      # --- to here")[0]
     assert block.count("\n") > 15 and block in (here.parent / "README.md").read_text()
+
+
+# ---------------------------------------------------------------- what tags say
+@pytest.mark.parametrize("tag, want", [
+    ("release-1.2.3", (1, 2, 3)), ("version-v17.2", (17, 2)), ("pg17", (17,)), ("RELEASE.2026-12-01T10-20-30Z", (2026, 12, 1, 10, 20, 30)),
+    ("2026-12-01", (2026, 12, 1)), ("v1.2.3-alpine3.20", (1, 2, 3)), ("16beta1", (16,)), ("2024.10", (2024, 10)), ("17-2026-12-01", (17,)),
+    # these say no version of the program
+    ("latest", None), ("alpine3.20", None), ("sha-06c57d6", None), ("sha-1234567", None), ("main-1234", None), ("b034a411c", None),
+    ("latest-pg17", None), ("stable-bookworm-12", None), ("", None), (None, None)])
+def test_the_version_a_tag_names(tag, want):
+    assert project.numbers(tag) == want
+
+
+@pytest.mark.parametrize("tag, old, new, want", [
+    ("1.2", "1.2", "1.3", "1.3"), ("v1.2.0-gpu", "v1.2.0", "v1.3.1", "v1.3.1-gpu"), ("1.2", "v1.2", "v1.3", "1.3"), ("1.2-gpu", "1.2", "1.2", "1.2-gpu"),
+    ("1.1", "1.2", "1.3", None), ("latest", "1.2", "1.3", None), ("1.2", "1.2", "latest", "latest"),
+    ("x-2026.1.2-06c57d6", "2026.1.2-06c57d6", "2026.1.3-06c57d7", None)])
+def test_the_tag_of_another_image_of_the_same_program(tag, old, new, want):
+    assert project.tag_like(tag, old, new) == want
+
+
+def test_steps_that_were_never_published_are_no_gap():
+    w, tags = s(steps="listed", tags="x"), "1.30.9 1.32.0 1.32.1 1.34.0".split()
+    assert project.stops(w, "1.30.4", "1.34.0", tags) == ["1.32.1"] and project.skipped(w, "1.30.4", "1.34.0") is None
+    with pytest.raises(Refused, match="would skip 1.31"):
+        project.stops(dict(w, steps="minor"), "1.30.4", "1.34.0", tags)
+
+
+def test_builds_of_one_day():
+    tags = "2026.12.26-34c191342 2026.12.26-b034a411c 2026.12.26 2026.12.27-aaaaaaa11 2026.12.26-b034a411c-arm".split()
+    assert project.builds(s(), "2026.12.25-06c57d66c", tags[1], tags) == [tags[1], tags[0]]
+    assert project.builds(s(withdrawn=[tags[0]]), "2026.12.25-06c57d66c", tags[1], tags) == [tags[1]]
+    assert project.builds(s(), "1.2", "1.3", ["1.3", "1.3.0"]) == ["1.3"]
+
+
+def test_the_digest_is_the_one_just_pulled(monkeypatch, tmp_path):
+    """one image can have several digests of one repository, and Docker does not say in which order"""
+    a, b = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+
+    def run(cmd, **kw):
+        if cmd[1] == "pull":
+            return subprocess.CompletedProcess(cmd, 0, "1.2: Pulling from x\nDigest: %s\nStatus: Image is up to date for x:1.2\n" % b, "")
+        return subprocess.CompletedProcess(cmd, 1, "", "no")
+    asked = []
+    monkeypatch.setattr(update, "sh", run)
+    monkeypatch.setattr(update, "inspect", lambda ref: asked.append(ref) or [{"Id": "id", "RepoDigests": ["x@" + a, "x@" + b]}])
+    assert update.Updater(type("P", (), {})(), str(tmp_path))._pull("x:1.2") == ("x:1.2@" + b, "id") and asked == ["x@" + b]
+
+
+@pytest.mark.parametrize("trial, one_disk, ratio, enough", [
+    (False, True, 1.0, 31), (False, True, 0.25, 22.5 + 1), (False, False, 1.0, 21), (True, True, 1.0, 51), (True, False, 0.25, 31)])
+def test_room_for_a_conversion(monkeypatch, tmp_path, trial, one_disk, ratio, enough):
+    """10 GB of data: what lies on the disk at the fullest moment, and not one GB less"""
+    free, folder = [0], tmp_path / "run"
+    folder.mkdir()
+    monkeypatch.setattr(update.copies, "docker_root", lambda: "/")
+    monkeypatch.setattr(update.os, "stat", lambda p, **kw: type("S", (), {"st_dev": 1 if one_disk else len(str(p))})())
+    monkeypatch.setattr(update.shutil, "disk_usage", lambda p: type("D", (), {"free": free[0] * 1e9})())
+    m = {"bytes": 10e9, "free_backup": 1e15, "free_data": 1e15, "same_disk": one_disk}
+    for gb, ok in ((enough + 0.1, True), (enough - 0.1, False)):
+        free[0] = gb
+        try:
+            update.Updater._room_to_convert({"folder": str(folder)}, {"reserve_gb": 0}, m, ratio, trial)
+            assert ok
+        except Refused as e:
+            assert not ok and "to convert the data" in str(e)

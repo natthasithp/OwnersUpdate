@@ -79,7 +79,7 @@ def test_the_copy_has_no_way_out(stack, monkeypatch):
     up, seen, real = stack.updater(), {}, copies.trial
 
     def look(u, run, source):
-        copy, mine = copies.build(u, run, source, run["new"])
+        copy, mine = copies.build(u, run, source, "new")
         bad = copy._up_and_check(mine)
         seen.update(copy.p.container("app"), net=inspect(copies.name_of(run) + "_default")[0])
         return bad
@@ -196,6 +196,7 @@ def test_a_young_release_waits_and_a_security_fix_does_not(stack, monkeypatch):
     monkeypatch.setattr(update, "_born", lambda created: update.time.time() - 86400)
     r = up.update("app", NEW)
     assert (r.status, r.exit_code) == ("waiting", 0) and "1.0 days old" in r.reason and started(up, "app") == before, r
+    (stack.state / stack.name / "app.waits.json").unlink()              # the date it was told; it is not asked for again meanwhile
     monkeypatch.setattr(update, "_born", lambda created: None)          # an image that does not say: its age counts from now on
     assert up.update("app", NEW).status == "waiting"
     monkeypatch.setattr(update.time, "time", lambda now=update.time.time: now() + 4 * 86400)

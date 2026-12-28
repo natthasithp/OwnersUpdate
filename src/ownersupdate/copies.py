@@ -75,30 +75,64 @@ def sweep(run, kind="ou-copy"):
 
 
 def group(p, run):
-    """every service of the copy"""
+    """every service of the copy that is in this compose file"""
     s = p.settings(run["service"])
     out = [run["service"]] + run.get("together", []) + run["with"]
-    for n in run.get("caches", []) + s["trial_with"] + [d["in"] for d in s["dumps"].values() if "in" in d]:
+    for n in run.get("caches", []) + s["trial_with"] + [d["in"] for d in s["dumps"].values() if isinstance(d.get("in"), str)]:
         if n not in out:
             out.append(n)
     return out
 
 
-def refuse(p, run):
+def _key(d):
+    """the name of a dump's service inside the copy"""
+    return d["in"] if isinstance(d["in"], str) else "other-%(project)s-%(service)s" % d["in"]
+
+
+def foreign(up, run):
+    """the databases of `dumps` that belong to other compose projects: name in the copy -> (that project, the service, its container).
+    How they are set up is read from that project's own files, the ones its container was started with"""
+    out = {}
+    for n, d in up.p.settings(run["service"])["dumps"].items():
+        if not isinstance(d.get("in"), dict) or _key(d) in out:
+            continue
+        name, c = d["in"]["service"], up._box(d)
+        said = c["Config"]["Labels"]
+        files, envs = ([x for x in said.get("com.docker.compose.project." + k, "").split(",") if x] for k in ("config_files", "environment_file"))
+        gone = [f for f in files + envs if not os.path.isfile(f)]
+        if gone or not files:
+            raise Refused("the database of dump %s cannot be set up in a copy: the compose file of project %s is not here (%s)" % (
+                n, d["in"]["project"], ", ".join(gone) or "its container names none"))
+        p = Project(files, envs, d["in"]["project"], settings={}, folder=said.get("com.docker.compose.project.working_dir"))
+        odd = p.drift(name, c)
+        if odd:
+            raise Refused("the compose file of project %s says something else than what runs (%s), so its %s cannot be set up in a copy" % (
+                d["in"]["project"], ", ".join(odd[:4]), name))
+        if name in group(up.p, run):
+            raise Refused("%s has a service %s of its own, and the copy cannot have two of that name" % (up.p.name, name))
+        out[_key(d)] = p, name, c
+    return out
+
+
+def refuse(up, run):
     """Refused, before anything is touched, when the copy could not be cut off from the rest"""
+    p = up.p
     if int(docker("version", "--format", "{{.Server.Version}}").split(".")[0]) < 28:
         raise Refused("a trial or a drill needs Docker 28 or newer: older ones cannot cut a network off from this machine")
     dumps = p.settings(run["service"])["dumps"]
     alone = [n for n in run["dumps"] if "in" not in dumps[n]]
     if alone:
         raise Refused("a trial or a drill of %s would not have its database (%s): a dump is not a copy that can run; say with `in` "
-                      "in which service its commands run" % (run["service"], ", ".join(alone)))
+                      "in which service, of this or of another compose project, its commands run" % (run["service"], ", ".join(alone)))
     for n in group(p, run):
         _service(p, run, n, "-")
+    for other, name, _ in foreign(up, run).values():
+        _service(other, run, name, "-", p.settings(run["service"])["skip"])
 
 
-def _service(p, run, name, image):
+def _service(p, run, name, image, skip=None):
     """the settings of one service of the copy"""
+    skip = p.settings(run["service"])["skip"] if skip is None else skip
     cfg = p.service(name)
 
     def no(what):
@@ -118,11 +152,11 @@ def _service(p, run, name, image):
         out["deploy"] = {"resources": limits}
     names = {cfg.get("container_name")} | {a for n in (cfg.get("networks") or {}).values() for a in (n or {}).get("aliases") or []}
     out["networks"] = {"default": {"aliases": sorted(n for n in names if n)}}
-    out["volumes"] = [_mount(p, run, v, no) for v in cfg.get("volumes") or []]
+    out["volumes"] = [_mount(p, run, v, no, skip) for v in cfg.get("volumes") or []]
     return out
 
 
-def _mount(p, run, v, no):
+def _mount(p, run, v, no, skip):
     if v["type"] == "tmpfs":
         return v
     if v["type"] not in ("volume", "bind"):
@@ -150,7 +184,7 @@ def _mount(p, run, v, no):
     if stat.S_ISDIR(mode) and not v.get("read_only"):
         return empty                                         # in `skip`: said not to be data
     if stat.S_ISDIR(mode):
-        if v["target"] in p.settings(run["service"])["skip"]:
+        if v["target"] in skip:
             return empty
         door = _door(real)
         if door:
@@ -159,10 +193,10 @@ def _mount(p, run, v, no):
     return {"type": "bind", "source": real, "target": v["target"], "read_only": True}
 
 
-def build(up, run, source, image):
-    """fill new volumes from the backup in folder `source`, write the compose file of the copy, start what the service needs;
-    -> the updater of the copy"""
-    from .update import Broken, Updater
+def build(up, run, source, side):
+    """side: the version it gets, "old" or "new". Fill new volumes from the backup in folder `source`, write the
+    compose file of the copy, start what the service needs; -> the updater of the copy"""
+    from .update import Broken, Updater, _image
     p, name, s = up.p, name_of(run), up.p.settings(run["service"])
     folder = os.path.join(run["folder"], "copy")
     os.makedirs(folder, mode=0o700)
@@ -173,19 +207,29 @@ def build(up, run, source, image):
     if mounts:
         up._helper(dict(run, folder=source, mounts=mounts), "unpack", "before")
     same = [run["service"]] + run.get("together", [])
-    services = {n: _service(p, run, n, image) for n in same}
+    services = {n: _service(p, run, n, _image(run, n, side)) for n in same}
     others = [n for n in group(p, run) if n not in same]
     for n in others:
         services[n] = _service(p, run, n, p.container(n)["Image"])
     for n, c in services.items():                            # the order they start in, as far as they are here
         c["depends_on"] = {d: how for d, how in (p.service(n).get("depends_on") or {}).items() if d in services}
+    files = {kind: {k: v for k, v in (p.config.get(kind) or {}).items() if k in {x["source"] for c in services.values() for x in c.get(kind) or []}}
+             for kind in ("secrets", "configs")}
+    far = foreign(up, run)
+    for key, (other, n, box) in far.items():
+        c = services[key] = _service(other, run, n, box["Image"], s["skip"])
+        c["networks"]["default"]["aliases"].append(n)
+        for kind, here in files.items():
+            for i, x in enumerate(c.get(kind) or []):        # two projects may use one name for different things
+                here["%s-%d" % (key, i)] = other.config[kind][x["source"]]
+                c[kind][i] = dict(x, source="%s-%d" % (key, i), target=x.get("target") or ("" if kind == "secrets" else "/") + x["source"])
+    others += list(far)
     volumes = {"copy%d" % i: {"name": m["source"], "external": True} for i, m in enumerate(mounts)}
     lines = ["name: " + name, "volumes: " + json.dumps(volumes),
              "networks: " + json.dumps({"default": {"internal": True, "driver_opts": {
                  "com.docker.network.bridge.gateway_mode_ipv%d" % v: "isolated" for v in (4, 6)}}})]
     for kind in ("secrets", "configs"):
-        used = {x["source"] for c in services.values() for x in c.get(kind) or []}
-        lines.append("%s: %s" % (kind, json.dumps({k: v for k, v in (p.config.get(kind) or {}).items() if k in used})))
+        lines.append("%s: %s" % (kind, json.dumps({k: {n: x for n, x in v.items() if n != "name"} for k, v in files[kind].items()})))
     lines.append("services:")
     for n, c in services.items():
         lines.append("  %s:" % json.dumps(n))
@@ -194,11 +238,13 @@ def build(up, run, source, image):
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")                    # may hold passwords from the environment: readable by nobody else
     mine = dict(s, check_host=[], neighbours="none", trial=False, allow_unchecked=True, together=run.get("together", []), follow=False,
-                build=None)
+                build=None, dumps={n: dict(d, **{"in": _key(d)}) for n, d in s["dumps"].items()})
     if s["check_host"]:
-        up.log("%s: check_host is left out, on this machine it would look at the real service" % run["service"])
+        up.log("%s: check_host is left out, on this machine it would look at the real service; a `check` with `image` looks from outside at a copy, "
+               "too" % run["service"])
     copy = Updater(Project([path], name=name, settings={"services": {run["service"]: mine}}), os.path.join(folder, "state"),
                    log=lambda text: up.log("copy of " + text))
+    copy.refs = {n: x["new"] for n, x in run.get("others", {}).items()}
     copy.only = {m["source"] for m in mounts}                # the other volumes of the copy are empty stand-ins
     if others:
         r = copy.p.compose("--progress", "quiet", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", str(s["health_wait"]),
@@ -206,14 +252,14 @@ def build(up, run, source, image):
         if r.returncode:
             raise Broken("%s did not start in the copy: %s" % (", ".join(others), tail(r)))
     for n, d in s["dumps"].items():
-        if not p.service(d["in"]).get("healthcheck"):
+        if not services[_key(d)].get("healthcheck"):
             time.sleep(s["steady"])                          # nothing says when it is ready
         if "copy" in d:
             first = os.path.join(folder, n + ".copy")
             with open(os.open(first, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
                 up._shell(d["copy"]["save"], "saving what the copy of dump %s needs" % n, d, stdout=out)
             with open(first, "rb") as fh:
-                copy._shell(d["copy"]["load"], "loading what the copy of dump %s needs" % n, d, stdin=fh)
+                copy._shell(d["copy"]["load"], "loading what the copy of dump %s needs" % n, dict(d, **{"in": _key(d)}), stdin=fh)
             os.remove(first)
     copy._load_dumps(dict(run, folder=source, lists={}), "before")
     return copy, dict(run, mounts=mounts, neighbours={}, folder=folder)
@@ -222,7 +268,7 @@ def build(up, run, source, image):
 def trial(up, run, source):
     """the new version on a copy of the data, and the way back from there when `back` says so; None when it is well, or the reason"""
     if not run["prepare"] and not run["back"]:
-        copy, mine = build(up, run, source, run["new"])
+        copy, mine = build(up, run, source, "new")
         return copy._up_and_check(mine) or copy._fallen(mine)
     bad, new = _whole(up, run, source, "forward" if not run["back"] else True)
     if new != DRILL and (new or not bad):
@@ -238,7 +284,7 @@ def drill(up, run, source):
 def _whole(up, run, source, way):
     """a whole update inside the copy. way: True goes back at the end, whatever happened; "forward" only when it failed.
     -> (what is wrong with the old version or the way back, or None; why the new version went back, DRILL, or None)"""
-    copy, mine = build(up, run, source, run["old"])
+    copy, mine = build(up, run, source, "old")
     bad = copy._up_and_check(mine) or copy._fallen(mine)
     if bad:
         return "the old version does not run on the restored copy: %s" % bad, None
