@@ -1,8 +1,6 @@
 # Changelog
 
-## 0.7.0
-
-There was no release 0.6.0; what was meant for it is in this one.
+## 0.6.0
 
 - `steps: minor`: no minor version is skipped; each one in between is an update of its own, with its own trial, check and way back. When one
   is not to be had, nothing starts.
