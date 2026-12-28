@@ -40,6 +40,12 @@ create sequence stock.tickets start 100 increment 5;
 select nextval('stock.tickets'), nextval('stock.tickets');
 create view stock.sold as select * from orders where state = 'sold';
 create materialized view stock.totals as select state, count(*) from orders group by state;
+create view cheap as select o.id, o.name from orders o where o.amount < 10;          -- majors do not write such a view the same way
+create materialized view stock.stale as select count(*) from stock.lines;            -- out of date a moment later, which is allowed
+delete from stock.lines where order_id = 5000;
+create materialized view stock.unfilled as select 1 as x with no data;
+create function plain() returns int language sql as 'select 1';
+comment on table orders is 'what was sold';
 create function stock.touch() returns trigger language plpgsql as $$ begin new.at = now(); return new; end $$;
 create trigger touch before update on orders for each row execute function stock.touch();
 alter table orders enable row level security;
@@ -49,6 +55,12 @@ grant usage on schema stock to "Odd ""Role";
 alter default privileges in schema stock grant select on tables to readers;
 create publication everything for table orders;
 select lo_from_bytea(4242, 'a large object');
+
+create database bare;
+\c bare
+drop schema public;
+create schema app;
+create view app.v as select x.a from (values (1)) x (a) where x.a > 0;
 
 \c "it's odd"
 create table "Odd ""Table" ("odd column" text);

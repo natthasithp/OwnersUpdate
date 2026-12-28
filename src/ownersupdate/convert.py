@@ -6,6 +6,7 @@ Nothing here touches the service or its data. The service is stopped and its che
   folder of the old one (`share`) is at /ownersupdate-old;
 * the new one is stopped, and a new container is made from what is in its volume: only what lies there counts;
 * `compare` is asked in both, and must print the same lines;
+* `verify` is asked in the new one, and must print nothing;
 * the new volume becomes the backup "converted", which update.py swaps in the way it puts back any backup.
 
 The setting `convert` is the name of a recipe below, or the same keys for another program:
@@ -14,6 +15,8 @@ The setting `convert` is the name of a recipe below, or the same keys for anothe
   ready    ends with 0 when the program answers; asked in both
   compare  prints what must be the same: names, structure, counts; asked in both, the order of the lines does not matter. A line with
            "at least: " in it ends with a number that may be higher afterwards
+  verify   may be left out: prints what is not as it should be; asked in the new container after its restart, when the old one is gone. What
+           `run` left in /ownersupdate-old is still there
   refuse   may be left out: prints what `run` cannot carry over, asked in the old one first; one line, and nothing is converted
   empty    container paths that are covered by an empty folder, like scripts that would fill a new database
   shell    the shell for these commands, sh
@@ -45,8 +48,16 @@ union all select 'prepared transaction ' || gid from pg_prepared_xacts
 union all select 'database ' || datname || ', which lets nobody in' from pg_database where (not datallowconn or datconnlimit = -2) and datname <> 'template0'
 """
 
-PG_RUN = PG + r"""
+# The structure of one database as pg_dump writes it: defaults, function bodies, views, comments, rights and all the rest
+PG_SCHEMA = PG + r"""
+schema() { local db=${1//\\/\\\\}; shift
+  local -a no=(); if pg_dump --help | grep -q -- --no-statistics; then no=(--no-statistics); fi
+  pg_dump "$@" --schema-only ${no[@]+"${no[@]}"} -d "dbname='${db//\'/\\\'}'" | { grep -vE '^(-- Dumped (from|by) |\\(un)?restrict )' || true; }; }
+"""
+
+PG_RUN = PG_SCHEMA + r"""
 old=(-h /ownersupdate-old)
+public="select 1 from pg_namespace where nspname = 'public'"
 
 # a new server has databases of its own; the ones the old one does not have go
 q template1 "${old[@]}" -c "select datname from pg_database where datname <> 'template0' order by datname" > /tmp/ou-dbs
@@ -59,9 +70,15 @@ while IFS= read -r db; do
   esc=${db//\\/\\\\}; via=template1; [ "$db" != template1 ] || via=postgres
   echo "database $db"
   pg_dump "${old[@]}" -Fc -d "dbname='${esc//\'/\\\'}'" | pg_restore --clean --if-exists --create --exit-on-error -d "$via"
+  # a new database has the schema `public`; one where it was removed does not get it back
+  [ -n "$(q "$db" "${old[@]}" -c "$public")" ] || q "$db" -c 'drop schema public' 2> /dev/null
 done < /tmp/ou-dbs
 grep -qx postgres /tmp/ou-dbs || q template1 -c 'drop database postgres'
 vacuumdb --all --analyze-only --quiet
+
+# for `verify`, when the old server is gone
+cp /tmp/ou-dbs /ownersupdate-old/ou-dbs; n=0
+while IFS= read -r db; do n=$((n + 1)); schema "$db" "${old[@]}" > /ownersupdate-old/ou-schema-$n; done < /tmp/ou-dbs
 
 # the settings: ALTER SYSTEM, lines changed in postgresql.conf, and who may log in
 set_of() { q template1 "$@" -c "select name || ' = ' || quote_literal(setting) from (select distinct on (name) name, setting, seqno
@@ -82,6 +99,28 @@ for f in hba ident; do
   done
   [ ! -s /tmp/ou-old ] || base64 -d /tmp/ou-old > "$dir/pg_$f.conf"
 done
+"""
+
+# Majors write the same view or default in different words. So when the text differs, the old structure is loaded into an empty database of the
+# new server, which then writes both in its own words.
+PG_VERIFY = PG_SCHEMA + r"""
+differ() { LC_ALL=C sort "$1" > /tmp/ou-a; LC_ALL=C sort "$2" > /tmp/ou-b
+  LC_ALL=C comm -23 /tmp/ou-a /tmp/ou-b | sed 's/^/missing: /'; LC_ALL=C comm -13 /tmp/ou-a /tmp/ou-b | sed 's/^/not there before: /'; }
+n=0
+while IFS= read -r db; do
+  n=$((n + 1)); was=/ownersupdate-old/ou-schema-$n
+  [ -s $was ] || { echo "in $db: its structure before is not known"; continue; }
+  schema "$db" > /tmp/ou-now
+  if cmp -s $was /tmp/ou-now; then continue; fi
+  q template1 -c "drop database if exists ownersupdate_check" 2> /dev/null
+  enc=$(q "$db" -c "show server_encoding")
+  q template1 -c "create database ownersupdate_check template template0 encoding '$enc' lc_collate 'C' lc_ctype 'C'"
+  [ -n "$(q "$db" -c "select 1 from pg_namespace where nspname = 'public'")" ] || q ownersupdate_check -c 'drop schema public'
+  if q ownersupdate_check -o /dev/null -f $was 2> /tmp/ou-error; then schema ownersupdate_check > /tmp/ou-was
+  else cp $was /tmp/ou-was; echo "in $db: the old structure cannot be loaded for comparison: $(tail -n 1 /tmp/ou-error)"; fi
+  differ /tmp/ou-was /tmp/ou-now | while IFS= read -r l; do printf 'in %s: %s\n' "$db" "$l"; done
+  q template1 -c "drop database ownersupdate_check with (force)"
+done < /ownersupdate-old/ou-dbs
 """
 
 # Everything of a server and of one database that must be there again; what belongs to an extension follows its version.
@@ -106,7 +145,8 @@ create temp view rel as select c.*, n.nspname from pg_class c join ns n on n.oid
   where not exists (select from own where classid = 'pg_class'::regclass and objid = c.oid);
 select 'extension ' || extname from pg_extension;
 select 'schema ' || quote_ident(nspname) from ns;
-select 'relation ' || format('%I.%I', nspname, relname) || ' ' || concat_ws(' ', relkind, relpersistence, pg_get_userbyid(relowner), relrowsecurity) from rel;
+select 'relation ' || format('%I.%I', nspname, relname) || ' ' || concat_ws(' ', relkind, relpersistence, pg_get_userbyid(relowner), relrowsecurity,
+  case when relkind = 'm' and not relispopulated then 'not filled' end) from rel;
 select 'column ' || format('%I.%I.%I', nspname, relname, attname) || ' ' || format_type(atttypid, atttypmod) || ' ' || attnotnull
   from pg_attribute join rel on rel.oid = attrelid where attnum > 0 and not attisdropped and relkind in ('r', 'p', 'v', 'm', 'f', 'c');
 select 'index ' || format('%I.%I', nspname, relname) || ' ' || indisvalid || indisunique from pg_index join rel on rel.oid = indexrelid;
@@ -116,7 +156,7 @@ select 'constraint ' || coalesce(c.conrelid::regclass::text, '') || ' ' || quote
   and not exists (select from own where classid = 'pg_class'::regclass and objid = c.conrelid);
 select 'trigger ' || tgrelid::regclass || ' ' || quote_ident(tgname) || ' ' || tgenabled::text from pg_trigger where not tgisinternal;
 select 'policy ' || polrelid::regclass || ' ' || quote_ident(polname) from pg_policy;
-select 'function ' || p.oid::regprocedure || ' ' || pg_get_userbyid(proowner) from pg_proc p join ns on ns.oid = pronamespace
+select 'function ' || p.oid::regprocedure || ' ' || pg_get_userbyid(proowner) || ' ' || md5(prosrc) from pg_proc p join ns on ns.oid = pronamespace
   where not exists (select from own where classid = 'pg_proc'::regclass and objid = p.oid);
 select 'type ' || format('%I.%I', nspname, typname) || ' ' || typtype::text from pg_type t join ns on ns.oid = typnamespace where typtype in ('d', 'e', 'r')
   and not exists (select from own where classid = 'pg_type'::regclass and objid = t.oid);
@@ -126,11 +166,14 @@ select 'grant ' || what || ' ' || case grantee when 0 then 'public' else pg_get_
     union all select 'schema ' || quote_ident(n.nspname), n.nspowner, n.nspacl from pg_namespace n join ns on ns.oid = n.oid
     union all select 'function ' || p.oid::regprocedure, proowner, coalesce(proacl, acldefault('f', proowner)) from pg_proc p join ns on ns.oid = pronamespace
       where not exists (select from own where classid = 'pg_proc'::regclass and objid = p.oid)
+    union all select 'large object ' || oid, lomowner, lomacl from pg_largeobject_metadata
     union all select concat_ws(' ', 'later', defaclobjtype, pg_get_userbyid(defaclrole), defaclnamespace::regnamespace), defaclrole, defaclacl from pg_default_acl
   ) x, aclexplode(acl) where grantee <> owner;
 select 'publication ' || quote_ident(pubname) from pg_publication;
 select 'event trigger ' || quote_ident(evtname) from pg_event_trigger;
-select 'large objects ' || count(*) from pg_largeobject_metadata;
+select 'large objects ' || concat_ws(' ', count(*), 'of', sum(size), 'bytes', md5(sum(('x' || substr(md5(concat_ws(' ', oid, size, who)), 1, 15))::bit(60)::bigint)::text))
+  from (select m.oid, pg_get_userbyid(lomowner) as who, coalesce((select max(pageno::bigint * (current_setting('block_size')::int / 4) + length(data))
+    from pg_largeobject where loid = m.oid), 0) as size from pg_largeobject_metadata m) x;
 select format('select %L || last_value || '' '' || is_called from %I.%I', format('sequence %I.%I ', nspname, relname), nspname, relname)
   from rel where relkind = 'S' \gexec
 select format('select %L || count(*) from only %I.%I', format('rows %I.%I ', nspname, relname), nspname, relname) from rel where relkind = 'r' \gexec
@@ -161,6 +204,7 @@ RECIPES = {"postgres": {
     "ready": PG + "pg_isready -q -h localhost && q template1 -c 'select 1' > /dev/null",
     "refuse": _with(PG + 'q template1 -c "$REFUSE"', REFUSE=PG_REFUSE),
     "run": PG_RUN,
+    "verify": PG_VERIFY,
     "compare": _with(PG_COMPARE, SERVER=PG_SERVER, DB=PG_DB),
     "empty": ["/docker-entrypoint-initdb.d"],
     "env": {"POSTGRES_HOST_AUTH_METHOD": "trust"}}}
@@ -255,6 +299,10 @@ def carry(up, run):
         odd = _odd(was, now)
         if odd:
             raise Broken("after the conversion %d things are not as before: %s" % (len(odd), "; ".join(odd[:8])))
+        if "verify" in c:
+            r = ask("new", "verify")
+            if r.returncode or r.stdout.strip():
+                raise Broken("after the conversion the structure is not as before: %s" % (tail(r) if r.returncode else "; ".join(r.stdout.splitlines()[:8])))
         stop("new")
         docker("rm", "-f", "-v", box("old"))                 # room for the packed copy
         docker("volume", "rm", *[m["source"] for m in old])

@@ -358,7 +358,7 @@ class Project:
             if out[k] is not None and not isinstance(out[k], str):
                 raise Refused("setting %s of %s must be a command" % (k, service))
         c = out["convert"]
-        if c is not None and c != "postgres" and not (isinstance(c, dict) and CONVERT <= set(c) <= CONVERT | {"refuse", "empty", "shell", "env"}):
+        if c is not None and c != "postgres" and not (isinstance(c, dict) and CONVERT <= set(c) <= CONVERT | {"refuse", "verify", "empty", "shell", "env"}):
             raise Refused("setting convert of %s must be `postgres`, or have %s" % (service, ", ".join(sorted(CONVERT))))
         if c is not None and (out["with"] or out["together"] or out["dumps"]):
             raise Refused("%s: `convert` carries over the data of one service; it cannot go with `with`, `together` or `dumps`" % service)

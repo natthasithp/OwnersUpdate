@@ -130,7 +130,12 @@ def test_what_a_dump_would_lose_is_refused(stack, prepare, why):
     ("q shop -c 'delete from stock.lines_0 where order_id = (select max(order_id) from stock.lines_0)'", "rows stock.lines_0"),
     ("q template1 -c 'drop role readers' || q shop -c 'drop owned by readers' && q template1 -c 'revoke readers from alice'", "readers"),
     ("q template1 -c 'drop database empty'", "missing: database empty"), ("q shop -c 'drop policy everybody on orders'", "missing: in shop: policy"),
-    ("q shop -c 'revoke select on orders from readers'", "missing: in shop: grant relation public.orders readers SELECT")])
+    ("q shop -c 'revoke select on orders from readers'", "missing: in shop: grant relation public.orders readers SELECT"),
+    ("q shop -c 'alter table orders alter at drop default'", "DEFAULT now()"),
+    ("q shop -c \"create or replace function plain() returns int language sql as 'select 2'\"", "function plain()"),
+    ("q shop -c \"create or replace view cheap as select id, name from orders where amount < 11\"", "(11)::numeric"),
+    ("q shop -c \"comment on table orders is 'other'\"", "COMMENT ON TABLE public.orders"),
+    ("q shop -c 'select lo_unlink(4242)'", "missing: in shop: large objects"), ("q shop -c 'select lo_truncate(lo_open(4242, 131072), 5)'", "large objects")])
 def test_anything_missing_afterwards_is_noticed(stack, monkeypatch, lose, why):
     """one row, one role, one database, one rule, one right: the comparison finds each, and the server stays as it was"""
     monkeypatch.setitem(convert.RECIPES, "postgres", dict(convert.RECIPES["postgres"], run=convert.RECIPES["postgres"]["run"] + "\n" + lose))
