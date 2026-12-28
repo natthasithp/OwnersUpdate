@@ -8,10 +8,12 @@ import json
 import os
 import re
 import stat
+import time
 
 from .project import NEVER, Project, Refused, docker, inspect, sh, tail
 
 LABEL = "ownersupdate.copy"
+DRILL = "failed on purpose, this is a drill"
 KEEP = {"image", "command", "entrypoint", "environment", "user", "group_add", "working_dir", "healthcheck", "init", "tmpfs",
         "read_only", "shm_size", "stop_signal", "stop_grace_period", "sysctls", "ulimits", "cap_add", "cap_drop", "security_opt",
         "hostname", "domainname", "secrets", "configs", "mem_limit", "mem_reservation", "memswap_limit", "mem_swappiness", "cpus",
@@ -46,18 +48,20 @@ def docker_root():
     return path
 
 
-def name_of(run):
+def name_of(run, kind="ou-copy"):
     whole = "%s/%s" % (run["project"], run["service"])
-    return "ou-copy-%s-%s" % (re.sub("[^a-z0-9]+", "-", whole.lower())[:30].strip("-"), hashlib.sha256(whole.encode()).hexdigest()[:8])
+    return "%s-%s-%s" % (kind, re.sub("[^a-z0-9]+", "-", whole.lower())[:30].strip("-"), hashlib.sha256(whole.encode()).hexdigest()[:8])
 
 
 def _volume(run, i):
     return "%s-%d" % (name_of(run), i)
 
 
-def sweep(run):
+def sweep(run, kind="ou-copy"):
     """remove everything of the copy; found by its label and its name, so also after a crash"""
-    name = name_of(run)
+    name = name_of(run, kind)
+    if kind == "ou-copy":
+        sweep(dict(run, project=name), "ou-stage")           # what a conversion inside the copy left behind
     sh(["docker", "rm", "-f", "ownersupdate-%s-%s" % (name, run["service"])])        # its helper
     for what, find, remove in (
             ("containers", ["ps", "-aq", "--filter", "label=com.docker.compose.project=" + name], ["rm", "-f", "-v"]),
@@ -72,17 +76,23 @@ def sweep(run):
 
 def group(p, run):
     """every service of the copy"""
-    more = p.settings(run["service"])["trial_with"]
-    return [run["service"]] + run["with"] + [n for n in more if n != run["service"] and n not in run["with"]]
+    s = p.settings(run["service"])
+    out = [run["service"]] + run.get("together", []) + run["with"]
+    for n in run.get("caches", []) + s["trial_with"] + [d["in"] for d in s["dumps"].values() if "in" in d]:
+        if n not in out:
+            out.append(n)
+    return out
 
 
 def refuse(p, run):
     """Refused, before anything is touched, when the copy could not be cut off from the rest"""
     if int(docker("version", "--format", "{{.Server.Version}}").split(".")[0]) < 28:
         raise Refused("a trial or a drill needs Docker 28 or newer: older ones cannot cut a network off from this machine")
-    if run["dumps"]:
-        raise Refused("a trial or a drill of %s would not have its database (%s): a dump is not a copy that can run"
-                      % (run["service"], ", ".join(run["dumps"])))
+    dumps = p.settings(run["service"])["dumps"]
+    alone = [n for n in run["dumps"] if "in" not in dumps[n]]
+    if alone:
+        raise Refused("a trial or a drill of %s would not have its database (%s): a dump is not a copy that can run; say with `in` "
+                      "in which service its commands run" % (run["service"], ", ".join(alone)))
     for n in group(p, run):
         _service(p, run, n, "-")
 
@@ -162,10 +172,13 @@ def build(up, run, source, image):
         mounts.append({"type": "volume", "source": _volume(run, i), "path": m["path"]})
     if mounts:
         up._helper(dict(run, folder=source, mounts=mounts), "unpack", "before")
-    services = {run["service"]: _service(p, run, run["service"], image)}
-    others = [n for n in group(p, run) if n != run["service"]]
+    same = [run["service"]] + run.get("together", [])
+    services = {n: _service(p, run, n, image) for n in same}
+    others = [n for n in group(p, run) if n not in same]
     for n in others:
         services[n] = _service(p, run, n, p.container(n)["Image"])
+    for n, c in services.items():                            # the order they start in, as far as they are here
+        c["depends_on"] = {d: how for d, how in (p.service(n).get("depends_on") or {}).items() if d in services}
     volumes = {"copy%d" % i: {"name": m["source"], "external": True} for i, m in enumerate(mounts)}
     lines = ["name: " + name, "volumes: " + json.dumps(volumes),
              "networks: " + json.dumps({"default": {"internal": True, "driver_opts": {
@@ -180,41 +193,67 @@ def build(up, run, source, image):
     path = os.path.join(folder, "compose.yaml")
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")                    # may hold passwords from the environment: readable by nobody else
-    mine = dict(s, check_host=[], dumps={}, neighbours="none", trial=False, allow_unchecked=True)
+    mine = dict(s, check_host=[], neighbours="none", trial=False, allow_unchecked=True, together=run.get("together", []), follow=False,
+                build=None)
     if s["check_host"]:
         up.log("%s: check_host is left out, on this machine it would look at the real service" % run["service"])
     copy = Updater(Project([path], name=name, settings={"services": {run["service"]: mine}}), os.path.join(folder, "state"),
                    log=lambda text: up.log("copy of " + text))
     copy.only = {m["source"] for m in mounts}                # the other volumes of the copy are empty stand-ins
     if others:
-        r = copy.p.compose("up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", str(s["health_wait"]),
+        r = copy.p.compose("--progress", "quiet", "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait", "--wait-timeout", str(s["health_wait"]),
                            *others, timeout=s["health_wait"] + 300)
         if r.returncode:
             raise Broken("%s did not start in the copy: %s" % (", ".join(others), tail(r)))
+    for n, d in s["dumps"].items():
+        if not p.service(d["in"]).get("healthcheck"):
+            time.sleep(s["steady"])                          # nothing says when it is ready
+        if "copy" in d:
+            first = os.path.join(folder, n + ".copy")
+            with open(os.open(first, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+                up._shell(d["copy"]["save"], "saving what the copy of dump %s needs" % n, d, stdout=out)
+            with open(first, "rb") as fh:
+                copy._shell(d["copy"]["load"], "loading what the copy of dump %s needs" % n, d, stdin=fh)
+            os.remove(first)
+    copy._load_dumps(dict(run, folder=source, lists={}), "before")
     return copy, dict(run, mounts=mounts, neighbours={}, folder=folder)
 
 
 def trial(up, run, source):
-    """the new version on a copy of the data; None when it is well, or the reason"""
-    copy, mine = build(up, run, source, run["new"])
-    return copy._up_and_check(mine) or copy._fallen(mine)
+    """the new version on a copy of the data, and the way back from there when `back` says so; None when it is well, or the reason"""
+    if not run["prepare"] and not run["back"]:
+        copy, mine = build(up, run, source, run["new"])
+        return copy._up_and_check(mine) or copy._fallen(mine)
+    bad, new = _whole(up, run, source, "forward" if not run["back"] else True)
+    if new != DRILL and (new or not bad):
+        return new                                           # the new version itself failed: that is the news, not the way back
+    return bad
 
 
 def drill(up, run, source):
     """the old version on the restored copy, an update that fails on purpose, and the way back; None, or what does not work"""
+    return _whole(up, run, source, True)[0]
+
+
+def _whole(up, run, source, way):
+    """a whole update inside the copy. way: True goes back at the end, whatever happened; "forward" only when it failed.
+    -> (what is wrong with the old version or the way back, or None; why the new version went back, DRILL, or None)"""
     copy, mine = build(up, run, source, run["old"])
     bad = copy._up_and_check(mine) or copy._fallen(mine)
     if bad:
-        return "the old version does not run on the restored copy: %s" % bad
-    r = copy._locked(run["service"], lambda: copy._update(run["service"], run["new"], trial=False, drill=True))
+        return "the old version does not run on the restored copy: %s" % bad, None
+    r = copy._locked(run["service"], lambda: copy._update(run["service"], run["new"], trial=False, drill=way))
+    if r.status == "updated":
+        return None, None
     if r.status != "rolled back":
-        return "the way back does not work (%s): %s" % (r.status, r.reason)
-    if copy.marked != copy.only:
-        return "the drill did not cover all the data: %s was never changed" % ", ".join(sorted(copy.only - (copy.marked or set())))
-    if mine["mounts"] and planted(mine["mounts"]):
-        return "the data of the failed version is still there after going back"
-    up.log("%s: drill: %s, then went back" % (run["service"], r.reason))
-    return None
+        return "the way back does not work (%s): %s" % (r.status, r.reason), None
+    if way is True:
+        if copy.marked != copy.only:
+            return "the drill did not cover all the data: %s was never changed" % ", ".join(sorted(copy.only - (copy.marked or set()))), r.reason
+        if mine["mounts"] and planted(mine["mounts"]):
+            return "the data of the failed version is still there after going back", r.reason
+        up.log("%s: drill: %s, then went back" % (run["service"], r.reason))
+    return None, r.reason
 
 
 def _door(folder):

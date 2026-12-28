@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+- `together`: services on one image (web, workers, scheduler) change version, are checked and go back as one. An image line in a shared `x-...`
+  block can be changed now.
+- `migrate`: commands of the new version that work on the data before it starts. When one fails, or is cut off, version and data go back.
+- `convert: postgres`: a new PostgreSQL major by dump and restore, away from the real data: the old version runs on the unpacked backup, the new
+  one takes everything over, and names, structure, rights and row counts must be the same before anything is replaced. Other programs can
+  bring commands of their own.
+- `caches`: started empty with every change of version. Without it a restored ERPNext 15 could not read what 16 had left in Redis.
+- A trial also goes back on the copy when `together`, `migrate` or `convert` is used (`trial_back`).
+- `dumps` with `in`: they run inside a service, and a trial can load them into its copy.
+- `follow`: finds the newest version by itself, one major at a time; a major that waits or failed does not hold back the present one's fixes.
+- `major_from`: never an x.0. `version` and `build`: policy and waiting days also for images built here. `check` can ask another container of the group.
+- Containers of a group are stopped side by side, no longer one after the other.
+- The start order (`depends_on`) is kept in a copy.
+- Going on after a crash also knows runs of 0.5.0. A version that failed under 0.5.0 stays known as failed.
+- Tests with real upgrades and forced failures of PostgreSQL and ERPNext, on GitHub, every Monday with the newest versions.
+
 ## 0.5.0
 
 - `tags`: a jump over several majors goes through the newest version of every major in between, one update after the other, each with its

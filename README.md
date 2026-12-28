@@ -42,6 +42,8 @@ Python 3.10 or newer on Linux, Docker with Compose v2. No Python dependencies. M
   may leave it behind on an update. The size of `dumps` is not known beforehand; only `reserve_gb` is checked for them. Network file systems, swarm, Kubernetes and Podman are not supported.
 - What a service changed elsewhere (another service's database, a mail that went out) is not taken back, unless you name that
   service in `with` or `dumps`.
+- **New majors of PostgreSQL and ERPNext** are proven by our tests on small, invented data only: see
+  [What is not proven](#what-is-not-proven).
 - Alpha. Try it on a copy of your project first.
 
 ## Install
@@ -86,7 +88,8 @@ ownersupdate forget app --keep 2               # delete old copies
 
 The image line of the compose file is rewritten to the exact image that runs, tag and digest (`example/app:4.2@sha256:…`), after
 an update and after a roll-back, also without `--to`. A variable in that line is replaced by the plain name. Comments and all
-other lines stay as they are. An image that comes from `extends` or a merged block is refused.
+other lines stay as they are. An image line in a shared `x-...` block is changed when every service that uses it changes version with
+this one ([`together`](#programs-of-several-containers)); otherwise, and for an image that comes from `extends`, the update is refused.
 
 | Exit code | Meaning |
 |---|---|
@@ -116,7 +119,9 @@ this backup can be used; the service is not stopped for it.
   too) or in `trial_with` (started without data).
 - `check` runs in the copy. `check_host` does not: on this machine it would look at the real service. An image without a shell
   can only use `check_host`, so its trial shows no more than that the new version starts and stays up. A service with `dumps`
-  cannot be tried.
+  can be tried when they say [`in` which service](#a-database-that-others-use-too-dumps) they run.
+- With `together`, `migrate` or `convert` a trial also goes back again on the copy, and passes only when the old version runs there
+  with the old data. `trial_back: true` does that for every service, `false` for none.
 - It needs Docker 28 or newer, room for one more copy and the data unpacked (a drill: three copies and twice the data unpacked),
   and the memory for a second container meanwhile. When there is no room, it refuses first.
 - While it runs, the settings of the service, passwords included, lie in a file only you can read. It is deleted afterwards.
@@ -127,6 +132,8 @@ this backup can be used; the service is not stopped for it.
 up. The next `update` of that service does the same before anything else, and starts no new update that time.
 
 - Cut off before the new version was there: the old version is started again.
+- Cut off while `migrate` or `convert` worked on the data: nobody could use the new version yet, so the old one comes back with its data.
+  The next `update` tries again from the start.
 - Cut off after that: people may have used the new version since, so **its data is never replaced without you**. When it runs and
   passes the checks, it stays, with everything written meanwhile. Otherwise nothing is touched, the exit code is 3, and you
   choose: `keep` or `back`.
@@ -157,6 +164,113 @@ version made **stays behind** after going back. `list` finds that: its lines mus
 "needs you", exit code 3. The commands run on this machine, in the folder you call `ownersupdate` from. Nothing else may be connected
 to that database while it is loaded.
 
+With `in: db`, the four commands run inside the container of the service `db` instead, and a trial becomes possible: the copy gets a `db`
+that starts empty, and the dump is loaded there. What else an empty server needs first, like the users of the database, goes into `copy`:
+
+```yaml
+        shop:
+          in: db
+          save: pg_dump -U postgres -Fc shop
+          check: pg_restore -l > /dev/null
+          load: pg_restore -U postgres -d template1 --clean --if-exists --create --exit-on-error
+          copy: {save: pg_dumpall -U postgres --roles-only, load: psql -q -U postgres -f -}
+```
+
+Give that `db` a health check that only passes once it is really ready, for PostgreSQL `pg_isready -h localhost`.
+
+### Programs of several containers
+
+Web, workers and scheduler often run the same image and must change version together. This is ERPNext, as our tests run it
+([the whole compose file](https://github.com/natthasithp/OwnersUpdate/blob/main/tests/erpnext/compose.yaml)); nothing in the tool knows ERPNext:
+
+```yaml
+    web:
+      together: [frontend, websocket, worker, scheduler, configurator]
+      with: [db, redis-queue]
+      caches: [redis-cache]
+      migrate: ["bench --site all migrate"]
+      policy: all
+      major_wait_days: 30
+      check_timeout: 180
+      check:
+        - "curl -fsS --retry 30 --retry-all-errors --retry-delay 2 -H 'Host: shop.example' localhost:8000/api/method/ping | grep -q pong"
+        - "curl -fsS -H 'Host: shop.example' -H 'Authorization: token invented-key:invented-secret' 'localhost:8000/api/resource/Customer?limit_page_length=1' | grep -q '\"name\"'"
+        - {in: frontend, run: "curl -fsS localhost:8080/login | grep -q '<title>Login'"}
+        - {in: frontend, run: "curl -fsS 'localhost:8080/socket.io/?EIO=4&transport=polling' | grep -q sid"}
+        - "bench --site shop.example doctor | grep -q 'Workers online: [1-9]'"
+      counts:
+        customers: {in: db, run: "mariadb -uroot -p$$MARIADB_ROOT_PASSWORD -N shop -e 'select count(*) from tabCustomer'"}
+        ledger: {in: db, run: "mariadb -uroot -p$$MARIADB_ROOT_PASSWORD -N shop -e 'select count(*) from `tabGL Entry`'"}
+```
+
+- `together`: all of them are stopped, changed, started, checked and taken back as one. One that ran once and ended well (a set-up job)
+  only gets the new image line; it is not run again.
+- `migrate`: run one after the other in a container of the new image, with the volumes and network of the service, after the copy and
+  before anything of the new version starts. When one fails, all goes back. What they print is kept in the run's folder.
+- `caches`: started empty with every change of version, both ways. This is not a detail: with ERPNext 16's entries in its Redis, a restored
+  ERPNext 15 answered every page with error 500.
+- The database and the files are copied while everything is stopped, so they belong to the same moment. That copy is the backup and the way
+  back; the program's own backup command is not needed for it.
+- An app that is not in the new image makes `bench migrate` fail, and so the update. Build your image with your apps, see
+  [Images you build yourself](#images-you-build-yourself).
+- Built web pages kept in a volume without a name go along to the next version, old pages included. Older ERPNext images have one
+  at `sites/assets`: list it in `skip` and set `renew_anonymous: true`.
+- `bench execute` prints nothing at all for 0, and then a count is refused. Ask the database, as above.
+
+### A new major that cannot read the old files: PostgreSQL
+
+```yaml
+    db:
+      convert: postgres
+      policy: all
+      major_wait_days: 7
+      major_from: 1                  # never an x.0
+      skip: [/var/lib/postgresql]    # see below
+      check: ["psql -U postgres -d shop -Atc 'select 1 from orders limit 1' | grep -qx 1"]
+      counts: {orders: "psql -U postgres -d shop -Atc 'select count(*) from orders'"}
+```
+
+A minor step is an update like any other. For a new major, the whole server is carried over by dump and restore:
+
+1. The server is stopped, and its files are copied and checked. That copy is the way back. Until step 5 nothing else touches the real data.
+2. The copy is unpacked into a scratch volume and the **old** version runs on it, without network. So the backup is known to start.
+3. The **new** version starts on an empty volume beside it and takes over the roles, then every database, with its own `pg_dump`. Then it
+   gets the settings that differ (`ALTER SYSTEM`, `postgresql.conf`, `pg_hba.conf`, `pg_ident.conf`) and statistics for the planner.
+4. It is stopped and started again from its volume, and compared with the old one: databases, roles, passwords, memberships, settings, schemas,
+   extensions, tables, columns, indexes, constraints, triggers, functions, rules, rights, sequences, and **the number of rows of every
+   table**. One difference, and the server stays on the old version.
+5. The new files take the place of the old ones the same way a backup is put back: unpacked beside, compared, renamed.
+
+A dump also makes every index new, so it may go from an Alpine image to a Debian one. `pg_upgrade` is faster, but needs both versions in one image.
+
+- **It refuses** what a dump would lose: tablespaces, replication slots, subscriptions, prepared transactions, and databases that let nobody in.
+- Not carried over: other files you put into the data folder, such as certificates. If the server cannot start without them, the update fails.
+- The superuser must be able to log in on the server's own socket, by `trust` (as in the official image) or with `POSTGRES_PASSWORD`.
+- **Since PostgreSQL 18 the official image keeps its data somewhere else.** Set `PGDATA: /var/lib/postgresql/data` in `environment` once,
+  before the first major, and keep your volume there. The image then also makes a volume without a name at `/var/lib/postgresql`, that is what
+  `skip` is for. Without this, the comparison finds an empty server and nothing changes.
+- The server is down for the whole time, and it needs room: about four times the data next to Docker's volumes, more with a trial.
+- What other services write in the seconds between the start of the new version and the end of its checks is lost when it goes back.
+
+Another program can say the same itself, with `convert: {share: …, ready: …, run: …, compare: …}`; the keys are explained at the top of
+[convert.py](https://github.com/natthasithp/OwnersUpdate/blob/main/src/ownersupdate/convert.py).
+
+### New versions by themselves
+
+`update` normally goes to the image that the compose file names or `--to` says. With `follow` it finds the newest version itself:
+
+```yaml
+      follow: true
+      tags: "crane ls postgres"      # or anything that prints one tag a line
+```
+
+It takes the newest version of the **next** major that `policy`, `major_from` and `withdrawn` allow, never more than one major at a time. While
+that one has to wait, or after it failed here, it takes the newest version of the present major instead: a bad major does not hold
+back fixes. Only tags spelled like the present one count.
+
+A followed major waits `major_wait_days` from the day this tool first saw it, not from the date of its newest release: a program that
+releases every week would never be old enough otherwise. Its release itself then waits `minor_wait_days`.
+
 ### Counts that must not fall
 
 A new version can start well with half of the data gone. Say what to count:
@@ -179,6 +293,8 @@ after 7 days; until then the result is "waiting", exit code 0. **A security fix 
 once. No tool can tell from an image alone whether it is one, so for unattended runs name a command that decides, for example with
 your vulnerability scanner. It gets the two images in `OWNERSUPDATE_OLD` and `OWNERSUPDATE_NEW`; exit code 0 means: do not wait.
 
+`major_from: 1` never takes an `x.0`: 19.0 waits until there is a 19.1.
+
 The age is the build date the image states. If it states none, the days count from when this tool first saw it. A rebuild of the
 same tag does not wait: it is mostly there to bring fixes.
 
@@ -190,18 +306,25 @@ Under `services: <name>:`, or under `defaults:` for all.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `check` | none | commands run inside the new container |
+| `check` | none | commands run inside the new container; `{in: worker, run: "…"}` for one of `together` or `with` |
 | `check_host` | none | commands run on this machine |
 | `allow_unchecked` | false | a service with data but no health check and no check is refused unless this is true |
 | `check_timeout` | 60 | seconds one check may take |
 | `local_image` | false | the image is built on this machine, see [Images you build yourself](#images-you-build-yourself) |
 | `with` | none | services whose data belongs to this one |
-| `dumps` | none | `name: {save, check, load, list}`, for a database that must keep running for others; `list` may be left out |
+| `together` | none | services on the same image that change version with this one |
+| `migrate` | none | commands run once with the new image, before the new version starts |
+| `caches` | none | services that hold only a cache; they start empty with every change of version |
+| `convert` | none | how data gets over a major that cannot read the old files: `postgres`, or `{share, ready, run, compare, refuse}` |
+| `work_timeout` | 14400 | seconds one command of `migrate` or `convert` may take |
+| `renew_anonymous` | false | volumes without a name start empty with every version |
+| `dumps` | none | `name: {save, check, load, list, in, copy}`, for a database that must keep running for others; the last three may be left out |
 | `skip` | none | container paths that are not data |
 | `binds` | none | folders outside the project folder that may be saved and put back |
 | `counts` | none | `name: command` that prints a number; it must not be lower after the update |
 | `count_drop` | 0 | by how many percent a count may fall all the same |
 | `trial` | auto | try every update on a copy first: true, false, or auto (when a copy is possible) |
+| `trial_back` | auto | go back on the copy as well: true, false, or auto (with `together`, `migrate` or `convert`) |
 | `trial_with` | none | services the copy needs besides `with`; they start there without data |
 | `neighbours` | project | which other containers must stay well: `project`, `host` or `none` |
 | `health_wait` | 240 | seconds to wait for a healthy container |
@@ -210,11 +333,15 @@ Under `services: <name>:`, or under `defaults:` for all.
 | `reserve_gb` | 2 | free space that must be left |
 | `policy` | minor | which steps are allowed: `all`, `minor`, `patch`, `none`. A new major needs `all`, and so does a tag without a version, like `latest` |
 | `major_wait_days` | 7 | how old a new major must be; also written into the Renovate rules |
+| `major_from` | 0 | the first minor version of a new major that is taken; 1 means never an x.0 |
 | `minor_wait_days` | 3 | the same for a new minor |
 | `patch_wait_days` | 3 | the same for a new patch version |
 | `security` | none | command on this machine; exit code 0 means: a security fix, do not wait |
 | `versions` | none | a Renovate `allowedVersions` value, for the Renovate rules |
 | `tags` | none | command on this machine that prints the image's tags, one a line, see [Several majors at once](#several-majors-at-once) |
+| `follow` | false | without `--to`: find the newest version in `tags`, see [New versions by themselves](#new-versions-by-themselves) |
+| `version` | none | command run in the image that prints its version, for images whose tag does not say it. `convert: postgres` knows its own |
+| `build` | none | command on this machine that builds `$OWNERSUPDATE_IMAGE` of version `$OWNERSUPDATE_TAG`, with `local_image` |
 | `withdrawn` | none | versions never to install, for example ones the maker took back |
 
 ### From Python
@@ -254,6 +381,21 @@ Set `local_image: true`, build under a tag of your choice and name it: `ownersup
 lasting name of their own (`app:ownersupdate-<id>`), which also goes into the image line of the compose file. So a next build may
 move `latest`, and `docker image prune` cannot take the way back. Nothing is pulled, the policy and the waiting days do not apply,
 and `forget` drops the names no kept run needs.
+
+Say with `version` how the image tells its version, and policy, waiting days, `major_from` and `convert` work as for any other. The days count
+from when this tool first saw that version. With `build` and `follow`, new versions are built and installed without you:
+
+```yaml
+    db:
+      local_image: true
+      convert: postgres              # knows its version; another program: version: "cat /app/VERSION"
+      build: "docker build --pull -t $$OWNERSUPDATE_IMAGE --build-arg VERSION=$$OWNERSUPDATE_TAG ./db"
+      tags: "crane ls postgres"
+      follow: true
+```
+
+The version that runs is not built again by itself, also when its base image got fixes: do that with `--to`. A version that failed is only built
+and tried again with `--again`, or when its settings change.
 
 A database that has its own backup (for PostgreSQL: pgBackRest or WAL archiving) can list its data path in `skip`. Then nothing is
 copied and the stop is short, but going back brings only the old **image** back, never the data. Use that only for steps the old
@@ -319,8 +461,25 @@ So choose this one if a service keeps data you care about, and you want the way 
 ```
 pip install -e ".[test]"
 pytest                  # without Docker
-OU_DOCKER=1 pytest      # also starts and removes throw-away containers named ou-test-* and ou-copy-*
+OU_DOCKER=1 pytest      # also starts and removes throw-away containers named ou-test-*, ou-copy-* and ou-stage-*
+OU_REAL=1 pytest tests/test_postgres.py tests/test_erpnext.py     # real upgrades: about an hour and 30 GB
 ```
+
+[real.yml](https://github.com/natthasithp/OwnersUpdate/blob/main/.github/workflows/real.yml) runs the real upgrades on GitHub: with fixed versions
+for every change, and every Monday with the newest that exist.
+
+### What is not proven
+
+- The servers in the tests are small and invented: some MB, seconds of migration. How long hundreds of GB take, we do not know.
+- PostgreSQL: 14 (Alpine) and 17 to 19 in the official images, and the extensions that come with it. Extensions that need steps of their own
+  around a restore (TimescaleDB), PostGIS, other people's images, and more than one server were not tried. That each row is *equal*
+  is checked by our tests; an update itself compares the numbers of rows, not their content.
+- ERPNext: 15 to 16 on MariaDB 11.8 with one site and one small custom app. Several sites and larger apps were not tried, nor new
+  majors of MariaDB. **On PostgreSQL, ERPNext's own migration from 15 to 16 fails**; its makers support PostgreSQL from 16 on. The trial finds
+  that and the site stays as it was. A minor step of 16 on PostgreSQL works. In our tests ERPNext itself could not submit an invoice on
+  PostgreSQL, neither 15.129 nor 16.60, so there the tests hold customers, notes and files, but no invoice.
+- A power cut is played by killing processes; nobody pulled a plug.
+- The checks are only as good as you write them. That every page and report of ERPNext works is not looked at.
 
 ## Licence
 

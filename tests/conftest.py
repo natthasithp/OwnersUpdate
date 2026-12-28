@@ -19,9 +19,13 @@ def sh(*a):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "docker: needs a Docker engine on this machine")
+    config.addinivalue_line("markers", "real: real upgrades of real programs; needs Docker, some GB and minutes")
 
 
 def pytest_collection_modifyitems(items):
+    for i in items:
+        if "real" in i.keywords and os.environ.get("OU_REAL") != "1":
+            i.add_marker(pytest.mark.skip(reason="set OU_REAL=1 to run the real upgrades of PostgreSQL and ERPNext"))
     if os.environ.get("OU_DOCKER") == "1":
         return
     for i in items:
@@ -49,8 +53,8 @@ class Stack:
         r = sh("docker", "compose", "-f", str(self.file), "up", "-d", "--wait")
         assert r.returncode == 0, r.stderr
 
-    def updater(self, **kw):
-        return Updater(Project([str(self.file)], **kw), str(self.state))
+    def updater(self, log=lambda text: None, **kw):
+        return Updater(Project([str(self.file)], **kw), str(self.state), log=log)
 
     def run(self, service, cmd):
         r = sh("docker", "compose", "-f", str(self.file), "exec", "-T", service, "sh", "-c", cmd)

@@ -1,0 +1,5 @@
+app_name = "invented"
+app_title = "Invented"
+app_publisher = "Nobody"
+app_description = "An invented custom app for the tests"
+app_license = "mit"

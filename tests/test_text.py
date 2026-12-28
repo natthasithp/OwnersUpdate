@@ -1,5 +1,6 @@
 """The parts that need no container: image lines, policies, Renovate rules, the command line."""
 import json
+import pathlib
 import subprocess
 
 import pytest
@@ -221,3 +222,51 @@ def test_going_back_on_request_is_no_failure(cmd, status, code, monkeypatch):
     monkeypatch.setattr(cli, "Project", lambda *a: None)
     monkeypatch.setattr(cli, "Updater", lambda *a, **k: up())
     assert cli.main([cmd, "web"] + (["--yes"] if cmd == "back" else [])) == code
+
+
+# ---------------------------------------------------------------- finding versions, and settings that belong together
+@pytest.mark.parametrize("old, tags, more, want", [
+    ("17.6", "17.7 17.10 18.0 18.1 18 19.0 19beta1 latest 18.2-alpine", {}, ["18.1", "17.10"]),
+    ("17.6", "17.7 18.0", {"major_from": 1}, ["17.7"]), ("17.6", "18.1 17.6", {"policy": "minor"}, ["17.6"]),
+    ("v15.9.1", "v14.99.0 v15.10.0 v16.0.0 v16.1.0-rc.1 v16.1.0 v17.2.0", {"major_from": 1}, ["v16.1.0", "v15.10.0"]),
+    ("17.6-alpine", "17.7 17.7-alpine 18.1", {}, ["17.7-alpine"]), ("17.6", "16.1", {}, []),
+    ("17.6", "18.1 18.2", {"withdrawn": ["18.2"]}, ["18.1"])])
+def test_the_versions_to_try_by_themselves(old, tags, more, want):
+    assert project.candidates(s(**more), old, tags.split(), old) == want
+
+
+def test_an_early_major_is_not_taken():
+    w = s(major_from=1)
+    assert project.too_early(w, "18.3", "19.0") and project.too_early(w, "18", "19") and project.too_early(w, "v15.2.0", "v16.0.4")
+    assert not (project.too_early(w, "18.3", "19.1") or project.too_early(w, "18.0", "18.0") or project.too_early(s(), "18.3", "19.0"))
+    r = by_text(renovate.rules([("db", "postgres:18.3", w)]))
+    assert r["db: early or withdrawn versions"]["allowedVersions"] == "!/^v?\\d+\\.(0)([.-]|$)/"
+    r = by_text(renovate.rules([("db", "postgres:18.3", s(major_from=1, withdrawn=["18.9"]))]))
+    assert r["db: early or withdrawn versions"]["allowedVersions"] == "!/^v?((18\\.9)(-|$)|\\d+\\.(0)([.-]|$))/"
+
+
+@pytest.mark.parametrize("bad, why", [
+    ({"together": ["b"], "with": ["b"]}, "only once"), ({"convert": "oracle"}, "must be `postgres`"), ({"convert": {"run": "x"}}, "or have"),
+    ({"convert": "postgres", "with": ["b"]}, "cannot go with"), ({"follow": True}, "needs `tags`"), ({"build": "x"}, "`build` needs"),
+    ({"dumps": {"d": {"save": "x", "check": "x", "load": "x", "in": "gone"}}}, "another service"),
+    ({"dumps": {"d": {"save": "x", "check": "x", "load": "x", "copy": {"save": "x", "load": "x"}}}}, "`copy` needs `in`"),
+    ({"check": [{"in": "gone", "run": "x"}]}, "a check of a"), ({"trial_back": 3}, "true, false or auto"), ({"together": "b"}, "must be a list")])
+def test_settings_that_do_not_fit(monkeypatch, bad, why):
+    monkeypatch.setattr(project.Project, "read", lambda self: {"name": "p", "services": {"a": {}, "b": {}}})
+    with pytest.raises(Refused, match=why.replace("(", "\\(")):
+        project.Project(["compose.yaml"], settings={"services": {"a": bad}}).settings("a")
+
+
+def test_what_a_conversion_may_change():
+    from collections import Counter
+
+    from ownersupdate.convert import _odd
+    was = Counter(["a 1", "x: at least: rows t 5", "b", "b"])
+    assert not _odd(was, Counter(["b", "x: at least: rows t 6", "a 1", "b"]))
+    assert _odd(was, Counter(["a 2", "b"])) == ["missing: a 1", "missing: b", "not there before: a 2", "less than before: x: at least: rows t 5 -> 0"]
+
+
+def test_the_erpnext_settings_of_the_readme_are_the_ones_tested():
+    here = pathlib.Path(__file__).parent
+    block = (here / "erpnext" / "compose.yaml").read_text().split("from here\n")[1].split("      # --- to here")[0]
+    assert block.count("\n") > 15 and block in (here.parent / "README.md").read_text()

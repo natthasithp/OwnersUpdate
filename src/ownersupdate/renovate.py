@@ -13,12 +13,13 @@ def rules(services):
     for name, ref, s in services:
         repo = split_ref(ref)[0]
         have = by.setdefault(repo, {"names": [], "policy": "all", "wait": {"major": 0, "minor": 0, "patch": 0},
-                                    "versions": None, "withdrawn": set()})
+                                    "versions": None, "withdrawn": set(), "from": 0})
         have["names"].append(name)
         have["policy"] = max(have["policy"], s["policy"], key=RANK.get)
         for step in have["wait"]:
             have["wait"][step] = max(have["wait"][step], s[step + "_wait_days"])
         have["withdrawn"] |= set(s["withdrawn"])
+        have["from"] = max(have["from"], s["major_from"])
         if s["versions"] and have["versions"] not in (None, s["versions"]):
             raise Refused("%s has two different `versions` (%s)" % (repo, ", ".join(have["names"])))
         have["versions"] = have["versions"] or s["versions"]
@@ -39,13 +40,17 @@ def rules(services):
             if days and step not in off:
                 out.append(dict({"description": "%s: a new %s waits %d days" % (who, step, days)}, **m,
                                 matchUpdateTypes=[step], minimumReleaseAge="%d days" % days))
-        if h["versions"] and h["withdrawn"]:
-            raise Refused("%s: `versions` and `withdrawn` both become Renovate's allowedVersions; put both in `versions`" % who)
+        early = h["from"] if "major" not in off else 0
+        if h["versions"] and (h["withdrawn"] or early):
+            raise Refused("%s: `versions`, `withdrawn` and `major_from` all become Renovate's allowedVersions; put them in `versions`" % who)
         if h["versions"]:
             out.append(dict({"description": "%s: allowed versions" % who}, **m, allowedVersions=h["versions"]))
-        if h["withdrawn"]:
-            out.append(dict({"description": "%s: withdrawn versions" % who}, **m, allowedVersions="!/^v?(%s)(-|$)/" % "|".join(
-                re.escape(v) for v in sorted(h["withdrawn"]))))
+        no = ["(%s)(-|$)" % "|".join(re.escape(v) for v in sorted(h["withdrawn"]))] if h["withdrawn"] else []
+        if early:                                            # Renovate cannot tell a new major here: this also holds for the present one
+            no.append("\\d+\\.(%s)([.-]|$)" % "|".join(map(str, range(early))))
+        if no:
+            out.append(dict({"description": "%s: %s" % (who, "withdrawn versions" if not early else "early or withdrawn versions")}, **m,
+                            allowedVersions="!/^v?%s/" % (no[0] if len(no) == 1 else "(%s)" % "|".join(no))))
     return out
 
 
