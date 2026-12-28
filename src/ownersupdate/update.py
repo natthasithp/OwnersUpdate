@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 
 from . import convert, copies, project, worker
 from .copies import DRILL
-from .project import (DEFAULTS, NEVER, Refused, builds, candidates, docker, full, inspect, numbers, policy_refusal, running, sh, skipped, split_ref,
+from .project import (DEFAULTS, NEVER, Refused, builds, candidates, docker, full, inspect, listed, numbers, policy_refusal, running, sh, skipped, split_ref,
                       step, stops, tag_like, tail, too_early)
 
 HELPER = os.environ.get("OWNERSUPDATE_HELPER") or (
@@ -504,9 +504,9 @@ class Updater:
     def _snapshot(self, which):
         if which == "none":
             return {}
-        args = ["ps", "-q"] + (["--filter", "label=com.docker.compose.project=" + self.p.name] if which == "project" else [])
+        args = (["--filter", "label=com.docker.compose.project=" + self.p.name] if which == "project" else [])
         out = {}
-        for c in inspect(*docker(*args).split()):
+        for c in listed(*args):
             if c["HostConfig"].get("AutoRemove") or c["Config"]["Labels"].get("com.docker.compose.oneoff") == "True":
                 continue
             out[c["Name"].lstrip("/")] = (c["State"].get("Health") or {}).get("Status", "running")
@@ -628,8 +628,8 @@ class Updater:
         """the container `in` names: of a service of this file, or of another compose project"""
         if isinstance(d["in"], str):
             return self.p.container(d["in"])
-        found = inspect(*docker("ps", "-aq", *["--filter=label=com.docker.compose." + x for x in (
-            "project=" + d["in"]["project"], "service=" + d["in"]["service"], "oneoff=False")]).split())
+        found = listed("-a", *["--filter=label=com.docker.compose." + x for x in (
+            "project=" + d["in"]["project"], "service=" + d["in"]["service"], "oneoff=False")])
         if len(found) != 1:
             raise Refused("service %s of project %s has %d containers; exactly one is supported" % (d["in"]["service"], d["in"]["project"], len(found)))
         return found[0]

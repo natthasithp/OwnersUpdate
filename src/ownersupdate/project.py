@@ -87,9 +87,9 @@ def inspect(*names):
     return json.loads(docker("inspect", *names)) if names else []
 
 
-def running():
-    """every running container; one that ends between the list and the look is left out"""
-    names = docker("ps", "-q").split()
+def listed(*args):
+    """the containers that `docker ps -q` with these arguments lists; one that goes away between the list and the look is left out"""
+    names = docker("ps", "-q", *args).split()
     if not names:
         return []
     r = sh(["docker", "inspect", *names])
@@ -97,6 +97,10 @@ def running():
     if r.returncode and not (lines and all("no such object" in line.lower() for line in lines)):
         raise RuntimeError("docker inspect: %s" % tail(r))
     return json.loads(r.stdout)
+
+
+def running():
+    return listed()
 
 
 def split_ref(ref):
@@ -377,10 +381,8 @@ class Project:
         return self.config["services"][name]
 
     def containers(self, service):
-        ids = docker("ps", "-aq", "--filter", "label=com.docker.compose.project=" + self.name,
-                     "--filter", "label=com.docker.compose.service=" + service,
-                     "--filter", "label=com.docker.compose.oneoff=False").split()
-        return inspect(*ids)
+        return listed("-a", "--filter", "label=com.docker.compose.project=" + self.name, "--filter", "label=com.docker.compose.service=" + service,
+                      "--filter", "label=com.docker.compose.oneoff=False")
 
     def container(self, service):
         found = self.containers(service)

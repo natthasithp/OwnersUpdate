@@ -506,3 +506,18 @@ def test_a_slow_check(stack):
     up = ready(stack, check=["sleep 3"], check_timeout=1)
     r = up.update("app", NEW)
     assert r.status in ("needs you", "rolled back") and "no answer within 1" in r.reason, r
+
+
+def test_a_container_that_goes_away_between_the_list_and_the_look(stack, monkeypatch):
+    """a short job of somebody else ends just then: it is left out, and the update is none the worse for it"""
+    from ownersupdate import project
+    up = ready(stack)
+    real = project.docker
+
+    def docker(*a, **kw):
+        out = real(*a, **kw)
+        return out + "\n0123456789ab" if a[0] == "ps" and {"-q", "-aq"} & set(a) else out
+    monkeypatch.setattr(project, "docker", docker)
+    assert len(up.p.containers("app")) == 1 and up._snapshot("project")
+    r = up.update("app", NEW)
+    assert r.status == "updated", r

@@ -34,6 +34,7 @@
 - A `check` with `image` looks from outside, on a copy too.
 - After a new major of PostgreSQL, the whole structure is compared as well: defaults, function bodies, views, comments, and the size of every
   large object. Before, a change in one of these was not noticed. A database without the schema `public` is no longer refused.
+- Another container that ends at the very moment it is looked at no longer makes an update fail.
 - A new major of PostgreSQL needs less room: two to three times the data instead of up to six.
 - Going on after a crash also knows runs of 0.5.0. A version that failed under 0.5.0 stays known as failed.
 - Tests with real upgrades and forced failures of PostgreSQL, ERPNext, Temporal, Traefik, node-exporter, SearXNG and Ollama, on GitHub, every
