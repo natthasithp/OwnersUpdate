@@ -1,0 +1,65 @@
+# Temporal the way its makers set it up: the server, its tools, and two databases on a PostgreSQL server that others use too.
+# The tests in test_temporal.py run this file. Every name and password is invented.
+x-ownersupdate:
+  defaults: {reserve_gb: 1}
+  services:
+    temporal:
+      # --- the settings of the README, from here
+      steps: minor
+      tags: "crane ls temporalio/server"
+      with: [tools]
+      migrate:
+        - image: "temporalio/admin-tools:$$OWNERSUPDATE_TAG"
+          run: >-
+            cd /etc/temporal/schema/postgresql/v12;
+            tool="temporal-sql-tool --plugin postgres12 --ep $$POSTGRES_SEEDS -p $$DB_PORT -u $$POSTGRES_USER --pw $$POSTGRES_PWD";
+            $$tool --db $$DBNAME update-schema -d temporal/versioned &&
+            $$tool --db $$VISIBILITY_DBNAME update-schema -d visibility/versioned
+      check:
+        - {in: tools, run: "for i in $$(seq 25); do temporal operator cluster health | grep -q SERVING && exit; sleep 2; done; exit 1"}
+        - {in: tools, run: "temporal operator namespace describe -n shop | grep -q Registered"}
+        - {in: tools, run: "temporal workflow list -n shop --limit 1 | grep -q order"}
+      counts:
+        workflows: {in: tools, run: "temporal workflow count -n shop | tr -dc 0-9"}
+      dumps:
+        main:
+          in: db
+          save: "pg_dump -U postgres -Fc temporal"
+          check: "pg_restore -l > /dev/null"
+          load: "pg_restore -U postgres -d template1 --clean --if-exists --create --exit-on-error"
+          list: "psql -U postgres -d temporal -Atc \"select table_name, column_name, data_type from information_schema.columns where table_schema = 'public'\""
+          copy: {save: "pg_dumpall -U postgres --roles-only", load: "psql -q -U postgres -f -"}
+        visibility:
+          in: db
+          save: "pg_dump -U postgres -Fc temporal_visibility"
+          check: "pg_restore -l > /dev/null"
+          load: "pg_restore -U postgres -d template1 --clean --if-exists --create --exit-on-error"
+          list: "psql -U postgres -d temporal_visibility -Atc \"select table_name, column_name, data_type from information_schema.columns where table_schema = 'public'\""
+      # --- to here
+
+services:
+  temporal:
+    image: temporalio/server:OLD
+    restart: unless-stopped
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_SEEDS: db
+      POSTGRES_USER: temporal
+      POSTGRES_PWD: invented-pw
+      DBNAME: temporal
+      VISIBILITY_DBNAME: temporal_visibility
+      BIND_ON_IP: 0.0.0.0
+    volumes: [./dynamicconfig.yaml:/etc/temporal/config/dynamicconfig/docker.yaml:ro]
+  tools:
+    image: temporalio/admin-tools:OLD
+    restart: unless-stopped
+    init: true
+    environment: {TEMPORAL_ADDRESS: "temporal:7233"}
+  db:
+    image: postgres:17.6
+    environment: {POSTGRES_PASSWORD: root-pw}
+    healthcheck: {test: [CMD, pg_isready, -h, localhost], interval: 2s, retries: 60}
+    volumes: [db:/var/lib/postgresql/data]
+volumes:
+  db:

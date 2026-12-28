@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 
 from . import convert, copies, project, worker
 from .copies import DRILL
-from .project import (DEFAULTS, NEVER, Refused, candidates, docker, full, inspect, numbers, policy_refusal, running, sh, split_ref, step, stops, tail,
+from .project import (DEFAULTS, NEVER, Refused, candidates, docker, full, inspect, numbers, policy_refusal, running, sh, skipped, split_ref, step, stops, tail,
                       too_early)
 
 HELPER = os.environ.get("OWNERSUPDATE_HELPER") or (
@@ -470,19 +470,31 @@ class Updater:
                            *(["--renew-anon-volumes"] if s["renew_anonymous"] else []),
                            "--wait", "--wait-timeout", str(s["health_wait"]), *_same(run), timeout=s["health_wait"] + 300)
         if r.returncode:
-            return "did not start: %s" % tail(r)
+            bad = []                                         # compose does not always say which one
+            for n in _same(run):
+                try:
+                    bad += ["%s (%s)" % (n, x) for x in map(self._unwell, self.p.containers(n)) if x]
+                except RuntimeError:
+                    pass                                     # gone while we look; what compose says must do
+            return "did not start: %s%s" % (", ".join(bad) + ": " if bad else "", tail(r))
         return self._check(run)
+
+    @staticmethod
+    def _unwell(c):
+        """why this container is not steady, or None"""
+        health = (c["State"].get("Health") or {}).get("Status", "healthy")
+        if c["State"]["Status"] != "running" or c["RestartCount"] or health != "healthy":
+            return "%s, %s, %d restarts" % (c["State"]["Status"], health, c["RestartCount"])
+        return None
 
     def _check(self, run):
         """is what runs now well? Starts and changes nothing; None, or the reason"""
         s, service = self.p.settings(run["service"]), run["service"]
         time.sleep(s["steady"])
         for n in _same(run):
-            c = self.p.container(n)
-            health = (c["State"].get("Health") or {}).get("Status", "healthy")
-            if c["State"]["Status"] != "running" or c["RestartCount"] or health != "healthy":
-                return "%snot steady after the start (%s, %s, %d restarts)" % (
-                    "" if n == service else n + ": ", c["State"]["Status"], health, c["RestartCount"])
+            why = self._unwell(self.p.container(n))
+            if why:
+                return "%snot steady after the start (%s)" % ("" if n == service else n + ": ", why)
         group = _same(run) + run["with"]
         there = {m.get("Name") or os.path.realpath(m.get("Source") or "") for n in group for m in self.p.container(n)["Mounts"]}
         lost = [m["path"] for m in run["mounts"] if m["source"] not in there]
@@ -568,7 +580,7 @@ class Updater:
         return self._locked(service, go)
 
     def _go(self, service, to, **how):
-        """to this version, by way of the majors in between"""
+        """to this version, by way of the majors (or minors) in between"""
         target, first = to or self.p.service(service)["image"], None      # the compose file changes on the way
         for ref in self._stops(service, target):             # one update after the other, each with its own copy, check and way back
             r = self._update(service, ref, **how)
@@ -625,19 +637,19 @@ class Updater:
         return "%s: major %d was first seen here %.1f days ago; it waits %d days (`--security` for a security fix)" % (new, major, max(age, 0), days)
 
     def _stops(self, service, target):
-        """the images to go by when several majors lie between the present version and the new one (setting `tags`)"""
+        """the images to go by when several majors, or minors with `steps: minor`, lie between the present version and the new one"""
         s = self.p.settings(service)
         if not s["tags"] or s["local_image"]:
             return []
         repo, tag, _ = split_ref(target)
         old = split_ref(self.p.container(service)["Config"]["Image"])[1]
         a, b = numbers(old), numbers(tag)
-        if not a or not b or b[0] - a[0] < 2:
+        if not a or not b or (b[0] - a[0] < 2 if s["steps"] == "major" else not skipped(s, old, tag) and a[0] == b[0]):
             return []
         r = sh(["sh", "-c", s["tags"]])
         if r.returncode or not r.stdout.split():
             raise Refused("`tags` names no versions, so the ones between %s and %s are not known: %s" % (old, tag, tail(r)))
-        return ["%s:%s" % (repo, t) for t in stops(old, tag, r.stdout.split(), s["withdrawn"])]
+        return ["%s:%s" % (repo, t) for t in stops(s, old, tag, r.stdout.split())]
 
     def _locked(self, service, what):
         try:
@@ -781,6 +793,17 @@ class Updater:
                 raise Refused(why)
         elif s["convert"] and not (numbers(tags[0]) and numbers(tags[1])):
             raise Refused("%s: `convert` needs versions; the tags do not name them, so set `version`" % plan["service"])
+        why = None if drill is True or new_id == plan["image_id"] else skipped(s, *tags)
+        if why:
+            raise Refused(why)
+        plan["tools"] = []
+        for m in s["migrate"]:                               # here before anything stops
+            ref = None
+            if not isinstance(m, str):
+                ref = m["image"].replace("$OWNERSUPDATE_TAG", (tags[1] if s["local_image"] else split_ref(new)[1]) or "")
+                self._image_room(ref, s["reserve_gb"], plan["image_id"])
+                ref = self._pull(ref)[0]
+            plan["tools"].append(ref)
         plan.update({"new": new, "new_id": new_id, "from": tags[0], "to": tags[1], "work_timeout": s["work_timeout"],
                      "convert": bool(s["convert"]) and step(*tags) == "major"})
         plan["prepare"] = bool(plan["convert"] or s["migrate"])
@@ -879,10 +902,16 @@ class Updater:
             convert.carry(self, run)
             self._put_data(run, "new")
         for i, cmd in enumerate(s["migrate"]):
+            files = None
+            if not isinstance(cmd, str):                     # with another image, but as this service: its network, variables and volumes
+                cmd, path = cmd["run"], os.path.join(run["folder"], "migrate-%d.json" % (i + 1))
+                with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+                    json.dump({"services": {run["service"]: {"image": run["tools"][i]}}}, fh)
+                files = [*self.p.files, path]
             self.log("%s: migrate: %s" % (run["service"], cmd))
             sh(["docker", "rm", "-f", "-v", self._once_name(run)])
             r = self.p.compose("--progress", "quiet", "--profile", "*", "run", "--rm", "--no-deps", "-T", "--pull", "never", "--name", self._once_name(run),
-                               "--entrypoint", "sh", run["service"], "-c", cmd, timeout=run["work_timeout"], stdin=subprocess.DEVNULL)
+                               "--entrypoint", "sh", run["service"], "-c", cmd, files=files, timeout=run["work_timeout"], stdin=subprocess.DEVNULL)
             sh(["docker", "rm", "-f", "-v", self._once_name(run)])       # after a timeout it would work on
             path = os.path.join(run["folder"], "migrate-%d.log" % (i + 1))
             with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:

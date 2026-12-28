@@ -60,6 +60,18 @@ def test_all_change_together_and_go_back_together(stack):
     assert up.p.container("worker")["HostConfig"]["RestartPolicy"]["Name"] == "always"
 
 
+def test_a_tool_in_another_image(stack):
+    """it runs as the service, with its variables and volumes, in the image named after the new tag"""
+    tool = {"image": OLD.rsplit(":", 1)[0] + ":$$OWNERSUPDATE_TAG", "run": "grep -q '^%s' /etc/alpine-release && %s" % (NUMBER, MIGRATE)}
+    up = program(stack, migrate=[tool])
+    r = up.update("web", NEW)
+    assert r.status == "updated" and stack.run("web", "cat /data/log") == "first\nmigrated", r
+    assert up.back("web").status == "rolled back" and old_again(stack, up)
+    up = program(stack, migrate=[dict(tool, image="alpine:no-such-tag")])
+    r = up.update("web", NEW)
+    assert r.status == "refused" and "cannot pull alpine:no-such-tag" in r.reason and old_again(stack, up), r
+
+
 @pytest.mark.parametrize("settings, extra, why", [
     ({"migrate": [MIGRATE, "echo no such app >&2; exit 5"]}, "", "migrate failed: echo no such app"),
     ({}, "[ $want = 1 ] || exit 3;", "worker"),
@@ -75,6 +87,23 @@ def test_what_fails_brings_everything_back(stack, settings, extra, why):
         assert "no such app" in open(os.path.join(r.folder, "migrate-2.log")).read()
     before = started(up, "web", "worker")
     assert up.update("web", NEW).status == "waiting" and started(up, "web", "worker") == before      # not again every night
+
+
+def test_the_one_that_did_not_start_is_named(stack, monkeypatch):
+    """also when compose only says that something is not healthy; what it says depends on the moment it looks"""
+    up = program(stack, "[ $want = 1 ] || exit 3;")
+    real, first = up.p.compose, [True]
+
+    def vague(*args, **kw):
+        r = real(*args, **kw)
+        if first and "--wait" in args:
+            first.clear()
+            time.sleep(2)                                    # it waited, and saw only that they are not all well
+            r.returncode, r.stdout, r.stderr = 1, "", "application not healthy after 30s"
+        return r
+    monkeypatch.setattr(up.p, "compose", vague)
+    r = up.update("web", NEW)
+    assert r.status == "rolled back" and "not healthy after 30s" in r.reason and "worker (" in r.reason and old_again(stack, up), r
 
 
 def test_a_trial_fails_when_the_way_back_does(stack, monkeypatch):

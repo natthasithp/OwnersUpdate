@@ -217,6 +217,76 @@ Web, workers and scheduler often run the same image and must change version toge
   at `sites/assets`: list it in `skip` and set `renew_anonymous: true`.
 - `bench execute` prints nothing at all for 0, and then a count is refused. Ask the database, as above.
 
+### Programs that keep no data
+
+A proxy, metrics, search, a model server: nothing is copied, only the image changes, and when a check fails the old one comes back. This is
+what our tests run with Traefik, node-exporter, SearXNG and Ollama
+([the whole compose file](https://github.com/natthasithp/OwnersUpdate/blob/main/tests/plain/compose.yaml)):
+
+```yaml
+    proxy:                           # has the Docker socket, so it cannot be tried on a copy: straight to the check, and back when it fails
+      follow: true
+      tags: "crane ls traefik"
+      check_host:                    # through the proxy to a program behind it: not without the password, and with it
+        - "[ $$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/) = 401 ]"
+        - "curl -fsS -u visitor:invented-pw http://127.0.0.1:8080/ | grep -q 'the shop'"
+    search:                          # tags are dates, so every January is a new major
+      follow: true
+      tags: "crane ls searxng/searxng"
+      policy: all
+      major_wait_days: 0             # and there is a new one most days: the newest would never be three days old
+      minor_wait_days: 0
+      patch_wait_days: 0
+      skip: [/etc/searxng, /var/cache/searxng]     # its image makes two volumes without a name, for things it can make again:
+      renew_anonymous: true                        # they start empty with every version
+      check: ["wget -qO- http://localhost:8080/healthz | grep -q OK"]
+    models:
+      follow: true
+      tags: "crane ls ollama/ollama"
+      skip: [/root/.ollama]          # many GB that can be fetched again: neither copied nor put back
+      check: ["ollama list"]
+```
+
+- **Write a check.** Without data nothing forces you to: with no check and no health check, it only sees whether the container stays up.
+- With the Docker socket, host rights or devices, a trial is not possible. `trial: auto` says so in its result and updates the real one at
+  once, so the service is away until the check has passed or the old version is back.
+- **Only at certain hours:** this tool has no clock of its own. Give that service a line of its own in cron, `ownersupdate update proxy`.
+- Tags with a commit in them (`2026.12.26-b034a411c`) are followed by their date. Of several builds on one day it takes any one.
+- A new image needs room beside the old one, and a model server's can have 9 GB: it asks for twice that before it pulls.
+
+### Tools in another image, and no minor version skipped: Temporal
+
+Temporal's server only starts when its database already has the schema of that version, the tool for that is in another image, and its
+makers want every minor version taken in turn. This is what our tests run
+([the whole compose file](https://github.com/natthasithp/OwnersUpdate/blob/main/tests/temporal/compose.yaml)):
+
+```yaml
+    temporal:
+      steps: minor
+      tags: "crane ls temporalio/server"
+      with: [tools]                  # a container of temporalio/admin-tools, for the checks: the server image has no client
+      migrate:
+        - image: "temporalio/admin-tools:$$OWNERSUPDATE_TAG"
+          run: >-
+            cd /etc/temporal/schema/postgresql/v12;
+            tool="temporal-sql-tool --plugin postgres12 --ep $$POSTGRES_SEEDS -p $$DB_PORT -u $$POSTGRES_USER --pw $$POSTGRES_PWD";
+            $$tool --db $$DBNAME update-schema -d temporal/versioned &&
+            $$tool --db $$VISIBILITY_DBNAME update-schema -d visibility/versioned
+      check:
+        - {in: tools, run: "for i in $$(seq 25); do temporal operator cluster health | grep -q SERVING && exit; sleep 2; done; exit 1"}
+        - {in: tools, run: "temporal operator namespace describe -n shop | grep -q Registered"}
+      counts:
+        workflows: {in: tools, run: "temporal workflow count -n shop | tr -dc 0-9"}
+      dumps: …                       # both databases, as in "A database that others use too"
+```
+
+- `migrate` with `image`: the command runs in that image, but as this service: with its variables, network and volumes. The image is fetched
+  before anything stops, and `$OWNERSUPDATE_TAG` is the tag of the new version.
+- `steps: minor`: 1.30 to 1.33 is three updates, 1.31, 1.32 and 1.33, each the newest of its minor and each with its own trial, backup, check
+  and way back. When `tags` lacks one in between, it refuses before the first step. With `follow` it takes the next minor only.
+- The number of workflows falls by itself when Temporal deletes finished ones after their time. Count what does not, or allow it with
+  `count_drop`.
+
 ### A new major that cannot read the old files: PostgreSQL
 
 ```yaml
@@ -313,7 +383,7 @@ Under `services: <name>:`, or under `defaults:` for all.
 | `local_image` | false | the image is built on this machine, see [Images you build yourself](#images-you-build-yourself) |
 | `with` | none | services whose data belongs to this one |
 | `together` | none | services on the same image that change version with this one |
-| `migrate` | none | commands run once with the new image, before the new version starts |
+| `migrate` | none | commands run once with the new image, before the new version starts; `{image, run}` for one in another image |
 | `caches` | none | services that hold only a cache; they start empty with every change of version |
 | `convert` | none | how data gets over a major that cannot read the old files: `postgres`, or `{share, ready, run, compare, refuse}` |
 | `work_timeout` | 14400 | seconds one command of `migrate` or `convert` may take |
@@ -339,6 +409,7 @@ Under `services: <name>:`, or under `defaults:` for all.
 | `security` | none | command on this machine; exit code 0 means: a security fix, do not wait |
 | `versions` | none | a Renovate `allowedVersions` value, for the Renovate rules |
 | `tags` | none | command on this machine that prints the image's tags, one a line, see [Several majors at once](#several-majors-at-once) |
+| `steps` | major | `minor`: no minor version is skipped either, see [Temporal](#tools-in-another-image-and-no-minor-version-skipped-temporal); needs `tags` |
 | `follow` | false | without `--to`: find the newest version in `tags`, see [New versions by themselves](#new-versions-by-themselves) |
 | `version` | none | command run in the image that prints its version, for images whose tag does not say it. `convert: postgres` knows its own |
 | `build` | none | command on this machine that builds `$OWNERSUPDATE_IMAGE` of version `$OWNERSUPDATE_TAG`, with `local_image` |
@@ -413,7 +484,7 @@ goes through the newest version of each one in between:
 
 `5.1` to `8.0` is then three updates: `6.9`, `7.4`, `8.0`, each with its own copy, its own check and its own way back. Only tags spelled like
 the new one count (`8.0-alpine` goes by `7.4-alpine`, not by `7.4`). When one fails, that step is taken back and the service stays on the
-last version that was well. `back` goes back one step at a time.
+last version that was well. `back` goes back one step at a time. With `steps: minor` every minor version in between is a step too.
 
 ## Renovate rules from the same policy
 
@@ -462,7 +533,7 @@ So choose this one if a service keeps data you care about, and you want the way 
 pip install -e ".[test]"
 pytest                  # without Docker
 OU_DOCKER=1 pytest      # also starts and removes throw-away containers named ou-test-*, ou-copy-* and ou-stage-*
-OU_REAL=1 pytest tests/test_postgres.py tests/test_erpnext.py     # real upgrades: about an hour and 30 GB
+OU_REAL=1 pytest tests/test_postgres.py tests/test_erpnext.py tests/test_temporal.py tests/test_plain.py     # real upgrades: over an hour, 50 GB
 ```
 
 [real.yml](https://github.com/natthasithp/OwnersUpdate/blob/main/.github/workflows/real.yml) runs the real upgrades on GitHub: with fixed versions
@@ -478,6 +549,9 @@ for every change, and every Monday with the newest that exist.
   majors of MariaDB. **On PostgreSQL, ERPNext's own migration from 15 to 16 fails**; its makers support PostgreSQL from 16 on. The trial finds
   that and the site stays as it was. A minor step of 16 on PostgreSQL works. In our tests ERPNext itself could not submit an invoice on
   PostgreSQL, neither 15.129 nor 16.60, so there the tests hold customers, notes and files, but no invoice.
+- Temporal: 1.30 to 1.33 with PostgreSQL 17, one server container and open workflows without a worker. A worker that keeps working through an
+  update, Elasticsearch, Cassandra, MySQL and a cluster of several servers were not tried.
+- Programs without data: one run of the four above. No GPU, and no model was loaded; in Traefik, no certificates.
 - A power cut is played by killing processes; nobody pulled a plug.
 - The checks are only as good as you write them. That every page and report of ERPNext works is not looked at.
 

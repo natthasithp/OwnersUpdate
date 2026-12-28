@@ -49,11 +49,29 @@ TAGS = "latest 6 6.2 6.2-alpine 6.4-alpine 7 7.2-alpine 7.10-alpine 7.10.1-alpin
     ("6.2-alpine", "9.0-alpine", ["7.10-alpine", "8.6-alpine"]), ("6.2-alpine", "8.6-alpine", ["7.10-alpine"]), ("7", "9.0-alpine", ["8.6-alpine"]),
     ("5", "8", ["6", "7"]), ("7.2-alpine", "8.6-alpine", []), ("5.0.1", "8.0.0", [])])
 def test_the_versions_in_between(old, new, want):
-    assert stops(old, new, TAGS) == want
+    assert stops(s(), old, new, TAGS) == want
 
 
 def test_a_withdrawn_version_is_no_stop():
-    assert stops("6.2-alpine", "8.6-alpine", TAGS, ["7.10-alpine"]) == ["7.2-alpine"]
+    assert stops(s(withdrawn=["7.10-alpine"]), "6.2-alpine", "8.6-alpine", TAGS) == ["7.2-alpine"]
+
+
+MINORS = "1.30 1.30.9 1.30.10 1.31.6 1.31.7 1.31.7-rc.1 1.32 1.32.4 1.33.0 2.0.0 2.1.3".split()
+
+
+@pytest.mark.parametrize("old, new, want", [
+    ("1.30.4", "1.33.0", ["1.31.7", "1.32.4"]), ("1.32.4", "1.33.0", []), ("1.30.4", "1.30.10", []), ("1.32.4", "2.1.3", ["1.33.0", "2.0.0"]),
+    ("1.29.7", "1.31.7", ["1.30.10"])])
+def test_no_minor_version_is_skipped(old, new, want):
+    assert stops(s(steps="minor"), old, new, MINORS) == want
+
+
+@pytest.mark.parametrize("old, new, tags, why", [
+    ("1.30.4", "1.33.0", "1.31.7 1.33.0", "1.31.7 -> 1.33.0 would skip 1.32"), ("1.28.0", "1.30.0", "1.30.0", "would skip 1.29"),
+    ("1", "3", "1 2 3", "needs versions with a minor number")])
+def test_a_minor_version_that_is_not_there_is_not_jumped_over(old, new, tags, why):
+    with pytest.raises(Refused, match=why):
+        stops(s(steps="minor"), old, new, tags.split())
 
 
 @pytest.mark.parametrize("fails, tags, status, old, tried", [
@@ -230,7 +248,11 @@ def test_going_back_on_request_is_no_failure(cmd, status, code, monkeypatch):
     ("17.6", "17.7 18.0", {"major_from": 1}, ["17.7"]), ("17.6", "18.1 17.6", {"policy": "minor"}, ["17.6"]),
     ("v15.9.1", "v14.99.0 v15.10.0 v16.0.0 v16.1.0-rc.1 v16.1.0 v17.2.0", {"major_from": 1}, ["v16.1.0", "v15.10.0"]),
     ("17.6-alpine", "17.7 17.7-alpine 18.1", {}, ["17.7-alpine"]), ("17.6", "16.1", {}, []),
-    ("17.6", "18.1 18.2", {"withdrawn": ["18.2"]}, ["18.1"])])
+    ("17.6", "18.1 18.2", {"withdrawn": ["18.2"]}, ["18.1"]),
+    ("2026.12.25-06c57d66c", "2026.12.24-aaaaaaa11 2026.12.25-06c57d66c 2026.12.25-f37dc91c1 2026.12.26-b034a411c latest 2026.12.27", {},
+     ["2026.12.26-b034a411c"]),
+    ("2026.12.25-06c57d66c", "2026.12.25-06c57d66c 2026.12.25-f37dc91c1", {}, ["2026.12.25-06c57d66c"]),
+    ("2026.12.31-06c57d66c", "2027.1.2-f37dc91c1", {"policy": "minor"}, [])])
 def test_the_versions_to_try_by_themselves(old, tags, more, want):
     assert project.candidates(s(**more), old, tags.split(), old) == want
 
@@ -247,7 +269,8 @@ def test_an_early_major_is_not_taken():
 
 @pytest.mark.parametrize("bad, why", [
     ({"together": ["b"], "with": ["b"]}, "only once"), ({"convert": "oracle"}, "must be `postgres`"), ({"convert": {"run": "x"}}, "or have"),
-    ({"convert": "postgres", "with": ["b"]}, "cannot go with"), ({"follow": True}, "needs `tags`"), ({"build": "x"}, "`build` needs"),
+    ({"convert": "postgres", "with": ["b"]}, "cannot go with"), ({"follow": True}, "needs `tags`"), ({"steps": "minor"}, "needs `tags`"), ({"steps": "patch"}, "major or minor"),
+    ({"migrate": [{"run": "x"}]}, "`migrate` of"), ({"build": "x"}, "`build` needs"),
     ({"dumps": {"d": {"save": "x", "check": "x", "load": "x", "in": "gone"}}}, "another service"),
     ({"dumps": {"d": {"save": "x", "check": "x", "load": "x", "copy": {"save": "x", "load": "x"}}}}, "`copy` needs `in`"),
     ({"check": [{"in": "gone", "run": "x"}]}, "a check of a"), ({"trial_back": 3}, "true, false or auto"), ({"together": "b"}, "must be a list")])

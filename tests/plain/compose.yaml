@@ -1,0 +1,68 @@
+# Programs that keep no data of their own: a proxy, metrics, search and a model server. The tests in test_plain.py run this file.
+# Every name and password is invented. PORT and PORT2 are free ports of the machine.
+x-ownersupdate:
+  defaults: {reserve_gb: 0}
+  services:
+    # --- the settings of the README, from here
+    proxy:                           # has the Docker socket, so it cannot be tried on a copy: straight to the check, and back when it fails
+      follow: true
+      tags: "crane ls traefik"
+      check_host:                    # through the proxy to a program behind it: not without the password, and with it
+        - "[ $$(curl -s -o /dev/null -w '%{http_code}' --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:PORT/) = 401 ]"
+        - "curl -fsS -u visitor:invented-pw --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:PORT/ | grep -q 'the shop'"
+    metrics:                         # sees the whole machine: not on a copy either
+      follow: true
+      tags: "crane ls prom/node-exporter"
+      check: ["wget -qO- http://127.0.0.1:PORT2/metrics | grep -q '^node_load1 '"]
+    search:                          # tags are dates, so every January is a new major
+      follow: true
+      tags: "crane ls searxng/searxng"
+      policy: all
+      major_wait_days: 0             # and there is a new one most days: the newest would never be three days old
+      minor_wait_days: 0
+      patch_wait_days: 0
+      skip: [/etc/searxng, /var/cache/searxng]     # its image makes two volumes without a name, for things it can make again:
+      renew_anonymous: true                        # they start empty with every version
+      check: ["for i in $$(seq 30); do wget -qO- http://localhost:8080/healthz | grep -q OK && exit; sleep 1; done; exit 1"]
+    models:
+      follow: true
+      tags: "crane ls ollama/ollama"
+      skip: [/root/.ollama]          # many GB that can be fetched again: neither copied nor put back
+      check: ["for i in $$(seq 30); do ollama list && exit; sleep 1; done; exit 1"]
+    # --- to here
+
+services:
+  proxy:
+    image: traefik:OLD_PROXY
+    restart: unless-stopped
+    command: [--providers.docker=true, --providers.docker.exposedbydefault=false, "--providers.docker.constraints=Label(`shop`,`NAME`)", "--entrypoints.web.address=:80"]
+    ports: ["127.0.0.1:PORT:80"]
+    volumes: [/var/run/docker.sock:/var/run/docker.sock:ro]
+  behind:
+    image: alpine:3.21
+    init: true
+    command: [sh, -c, "mkdir /www; echo the shop > /www/index.html; exec nc -lk -p 8000 -e sh -c 'read x; printf \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n\"; cat /www/index.html'"]
+    labels:
+      shop: NAME
+      traefik.enable: "true"
+      traefik.http.routers.NAME.rule: "PathPrefix(`/`)"
+      traefik.http.routers.NAME.middlewares: "NAME-login"
+      traefik.http.middlewares.NAME-login.basicauth.users: "visitor:LOGIN"
+      traefik.http.services.NAME.loadbalancer.server.port: "8000"
+  metrics:
+    image: prom/node-exporter:OLD_METRICS
+    restart: unless-stopped
+    command: ["--path.rootfs=/host", "--web.listen-address=127.0.0.1:PORT2"]
+    network_mode: host
+    pid: host
+    volumes: ["/:/host:ro"]
+  search:
+    image: searxng/searxng:OLD_SEARCH
+    restart: unless-stopped
+    environment: {SEARXNG_SECRET: invented-secret, GRANIAN_HOST: 0.0.0.0}
+  models:
+    image: ollama/ollama:OLD_MODELS
+    restart: unless-stopped
+    volumes: [models:/root/.ollama]
+volumes:
+  models:

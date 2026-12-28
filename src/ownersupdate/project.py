@@ -16,7 +16,8 @@ DEFAULTS = {
     "with": [],              # services whose data belongs to this one (its database): stopped, saved and put back together
     "together": [],          # services that run the same image (workers, scheduler): they change version with this one, both ways
     "caches": [],            # services that hold nothing but a cache: they start empty with every change of version, both ways
-    "migrate": [],           # shell commands run once with the new image, after the copy and before the new version starts
+    "migrate": [],           # shell commands run once with the new image, after the copy and before the new version starts; or
+                             # {"image": another one, like a schema tool, with $OWNERSUPDATE_TAG for the new tag, "run": a command}
     "convert": None,         # how the data gets over a new major that cannot read the old files: "postgres", or see convert.py
     "work_timeout": 14400,   # seconds one command of `migrate` or `convert` may take
     "renew_anonymous": False,  # volumes without a name start empty with every version, instead of moving on to the next one
@@ -38,6 +39,7 @@ DEFAULTS = {
     "versions": None, "withdrawn": [],
     "major_from": 0,         # a new major is taken from this minor version on: 1 never takes an x.0
     "tags": None,            # host command that prints the tags of the image, one a line: a jump over several majors goes by each of them
+    "steps": "major",        # or "minor": no minor version may be skipped either
     "follow": False,         # without --to: the newest of `tags` that the policy allows, one major at a time
     "version": None,         # command run in the image that prints its version, when the tag does not say (images built here)
     "build": None,           # host command that builds the image $OWNERSUPDATE_IMAGE (version $OWNERSUPDATE_TAG), with local_image
@@ -126,8 +128,12 @@ def step(old_tag, new_tag):
     return "patch" if n >= 2 and a[:2] == b[:2] or n < 2 and a == b else "minor"
 
 
+COMMIT = r"-(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}$"
+
+
 def spelling(tag):
-    """how a tag is written, without its numbers: v1.2.3-alpine -> v..-alpine"""
+    """how a tag is written, without its numbers: v1.2.3-alpine -> v..-alpine, and without the commit it was built from"""
+    tag = re.sub(COMMIT, "-commit", tag)
     return re.sub(r"\d+(\.\d+)*", lambda m: "." * m.group().count("."), tag, count=1)
 
 
@@ -139,29 +145,60 @@ def too_early(settings, old, new):
     return None
 
 
+def _unit(settings, n):
+    """what may not be skipped: the major version, or with `steps: minor` major and minor; None when the tag does not say it"""
+    k = 2 if settings["steps"] == "minor" else 1
+    return n[:k] if len(n) >= k else None
+
+
+def skipped(settings, old, new):
+    """why this step would leave out a minor version, or None (setting `steps`). Over a new major nobody can count them"""
+    a, b = numbers(old), numbers(new)
+    if settings["steps"] != "minor" or new == old:
+        return None
+    if not (a and b and _unit(settings, a) and _unit(settings, b)):
+        return "`steps: minor` needs versions with a minor number, not %s -> %s" % (old, new)
+    if a[0] == b[0] and b[1] - a[1] > 1:
+        return "%s -> %s would skip %d.%d, and `steps` allows no minor version to be skipped" % (old, new, a[0], a[1] + 1)
+    return None
+
+
 def candidates(settings, old, tags, like):
     """the tags to try by themselves, best first: the newest of the next major, then the newest of the present one. Never more
-    than one major at a time; `like`: a tag spelled the way the new one has to be"""
+    than one major at a time (one minor, with `steps: minor`); `like`: a tag spelled the way the new one has to be"""
     a, by = numbers(old), {}
     if not a:
         raise Refused("`follow` needs to know the present version; %s does not say it, set `version`" % (old or "the tag"))
     for t in tags:
         n = numbers(t)
-        if n and spelling(t) == spelling(like) and n >= a and not policy_refusal(settings, old, t) and not too_early(settings, old, t):
-            by[n[0]] = max(by.get(n[0], (n, t)), (n, t))
-    later = sorted(m for m in by if m > a[0])
-    return [by[m][1] for m in later[:1] + [a[0]] if m in by]
+        u = n and _unit(settings, n)
+        if n == a and t != like and re.search(COMMIT, t):    # another build of the same version: nothing says which is newer
+            continue
+        if u and spelling(t) == spelling(like) and n >= a and not policy_refusal(settings, old, t) and not too_early(settings, old, t):
+            by[u] = max(by.get(u, (n, t)), (n, t))
+    now = _unit(settings, a)
+    if not now:
+        raise Refused("`steps: minor` needs a present version with a minor number, not %s" % old)
+    later = sorted(u for u in by if u > now)
+    return [by[u][1] for u in later[:1] + [now] if u in by]
 
 
-def stops(old_tag, new_tag, tags, withdrawn=()):
-    """the versions to go by from old to new: the newest one of every major in between, spelled like the new one"""
-    a, b = numbers(old_tag), numbers(new_tag)
+def stops(settings, old_tag, new_tag, tags):
+    """the versions to go by from old to new: the newest one of every major in between (with `steps: minor` of every minor),
+    spelled like the new one"""
+    a, b = (_unit(settings, numbers(t)) for t in (old_tag, new_tag))
     out = {}
     for t in tags:
         n = numbers(t)
-        if n and a[0] < n[0] < b[0] and spelling(t) == spelling(new_tag) and t.lstrip("vV") not in withdrawn:
-            out[n[0]] = max(out.get(n[0], (n, t)), (n, t))
-    return [out[major][1] for major in sorted(out)]
+        u = n and _unit(settings, n)
+        if u and a and b and a < u < b and spelling(t) == spelling(new_tag) and t.lstrip("vV") not in settings["withdrawn"]:
+            out[u] = max(out.get(u, (n, t)), (n, t))
+    way = [out[u][1] for u in sorted(out)]
+    for x, y in zip([old_tag] + way, way + [new_tag]):       # known before the first step, not halfway
+        why = skipped(settings, x, y)
+        if why:
+            raise Refused(why + "; `tags` does not name one that is spelled like %s" % new_tag)
+    return way
 
 
 def policy_refusal(settings, old_tag, new_tag):
@@ -257,6 +294,13 @@ class Project:
         for c in out["check"]:
             if not isinstance(c, str) and not (isinstance(c, dict) and set(c) == {"in", "run"} and c["in"] in group):
                 raise Refused("a check of %s must be a command, or {in: a service of `with` or `together`, run: a command}" % service)
+        for m in out["migrate"]:
+            if not isinstance(m, str) and not (isinstance(m, dict) and set(m) == {"image", "run"} and all(isinstance(x, str) for x in m.values())):
+                raise Refused("`migrate` of %s must have commands, or {image: an image, run: a command}" % service)
+        if out["steps"] not in ("major", "minor"):
+            raise Refused("setting steps of %s must be major or minor" % service)
+        if out["steps"] == "minor" and not out["tags"] and not out["local_image"]:
+            raise Refused("%s: `steps: minor` needs `tags`, a command that prints the versions there are" % service)
         for k in ("security", "tags", "version", "build"):
             if out[k] is not None and not isinstance(out[k], str):
                 raise Refused("setting %s of %s must be a command" % (k, service))

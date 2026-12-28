@@ -1,7 +1,14 @@
 # Changelog
 
-## 0.6.0
+## 0.7.0
 
+There was no release 0.6.0; what was meant for it is in this one.
+
+- `steps: minor`: no minor version is skipped; each one in between is an update of its own, with its own trial, check and way back. When one
+  is not to be had, nothing starts.
+- `migrate` can name another image, `{image, run}`, for programs whose schema tool is not in the server's image. It runs as the service.
+- `follow` also works for tags that end with a commit, like `2026.12.26-b034a411c`.
+- README: programs that keep no data, such as a proxy or a search engine. They needed no new setting.
 - `together`: services on one image (web, workers, scheduler) change version, are checked and go back as one. An image line in a shared `x-...`
   block can be changed now.
 - `migrate`: commands of the new version that work on the data before it starts. When one fails, or is cut off, version and data go back.
@@ -15,8 +22,10 @@
 - `major_from`: never an x.0. `version` and `build`: policy and waiting days also for images built here. `check` can ask another container of the group.
 - Containers of a group are stopped side by side, no longer one after the other.
 - The start order (`depends_on`) is kept in a copy.
+- When containers do not start, the reason names them, also when Compose does not.
 - Going on after a crash also knows runs of 0.5.0. A version that failed under 0.5.0 stays known as failed.
-- Tests with real upgrades and forced failures of PostgreSQL and ERPNext, on GitHub, every Monday with the newest versions.
+- Tests with real upgrades and forced failures of PostgreSQL, ERPNext, Temporal, Traefik, node-exporter, SearXNG and Ollama, on GitHub, every
+  Monday with the newest versions of the first three.
 
 ## 0.5.0
 

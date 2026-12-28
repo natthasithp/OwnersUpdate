@@ -1,6 +1,6 @@
 name: real
 
-# Real upgrades of PostgreSQL and ERPNext over a major version, and real failures, in throw-away containers. Each test is a job of its
+# Real upgrades of PostgreSQL and ERPNext over a major version, of Temporal over minor ones, and real failures, in throw-away containers. Each test is a job of its
 # own. A pull request uses fixed versions; every Monday the newest ones that exist are tried, so a new major is met here first.
 on:
   push:
@@ -37,8 +37,11 @@ jobs:
           }
           read -r po pn < <(tags library/postgres | grep -xE '[0-9]+\.[0-9]+' | two 1)
           read -r eo en < <(tags frappe/erpnext | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | two 2)
+          te=$(comm -12 <(tags temporalio/server | sort) <(tags temporalio/admin-tools | sort) | grep -xE '1\.[0-9]+\.[0-9]+' | sort -V |
+            awk -F. '{last[$2]=$0; m=$2} END {print last[m-3], last[m-2], last[m-1], last[m]}')
+          echo "temporal $te" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "postgres $po -> $pn, erpnext $eo -> $en" | tee -a "$GITHUB_STEP_SUMMARY"
-          printf 'env<<E\nOU_POSTGRES_OLD=postgres:%s\nOU_POSTGRES_NEW=postgres:%s\nOU_ERPNEXT_OLD=%s\nOU_ERPNEXT_NEW=%s\nE\n' "$po" "$pn" "$eo" "$en" >> "$GITHUB_OUTPUT"
+          printf 'env<<E\nOU_POSTGRES_OLD=postgres:%s\nOU_POSTGRES_NEW=postgres:%s\nOU_ERPNEXT_OLD=%s\nOU_ERPNEXT_NEW=%s\nOU_TEMPORAL=%s\nE\n' "$po" "$pn" "$eo" "$en" "$te" >> "$GITHUB_OUTPUT"
 
   real:
     needs: versions
@@ -57,6 +60,9 @@ jobs:
           - {name: "erpnext: failures on the site itself", run: "tests/test_erpnext.py -k failures_on"}
           - {name: "erpnext on postgres: a major that its makers do not support", run: "tests/test_erpnext.py -k 'others_use_too and failed'"}
           - {name: "erpnext on postgres: a minor step and back", run: "tests/test_erpnext.py -k 'others_use_too and updated'"}
+          - {name: "temporal: every minor version and back", run: "tests/test_temporal.py -k every_minor"}
+          - {name: "temporal: failures on the server itself", run: "tests/test_temporal.py -k failures_on"}
+          - {name: "programs without data: proxy, metrics, search, models", run: "tests/test_plain.py"}
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
