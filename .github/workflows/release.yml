@@ -1,6 +1,7 @@
 name: release
 
-# A pushed tag makes a GitHub release marked as a pre-release. publish.yml uploads the same tag to PyPI.
+# A pushed tag makes a GitHub release; only a trial version (0.7.0rc1, 0.7.0b1, 0.7.0a1, 0.7.0.dev1) is marked as a pre-release.
+# publish.yml uploads the same tag to PyPI.
 on:
   push:
     tags: ["v*"]
@@ -33,6 +34,10 @@ jobs:
       - name: Release
         run: |
           awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on=($2==v); next} on' CHANGELOG.md > notes.md
-          gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --prerelease --title "OwnersUpdate ${GITHUB_REF_NAME#v} (alpha)" --notes-file notes.md
+          case "${GITHUB_REF_NAME#v}" in
+            *[!0-9.]*) trial=--prerelease ;;      # letters in the number = a trial version
+            *) trial= ;;
+          esac
+          gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag $trial --title "OwnersUpdate ${GITHUB_REF_NAME#v}" --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}
