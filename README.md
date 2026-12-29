@@ -19,7 +19,7 @@ $ echo $?
 Built for a one-person company run with AI agents. It is shaped by how one owner really uses it every day; if you work the same way,
 it should fit you too.
 
-> **Early version (alpha).** Independent checks of 0.1.0 and of a draft of 0.4.0 found faults. They are fixed, but those fixes are
+> **Still young.** Independent checks of 0.1.0 and of a draft of 0.4.0 found faults. They are fixed, but those fixes are
 > proven only by our own tests, not by a second independent check. It has done the updates on our own server since December 2026, which is
 > a short time. Run `drill` and `trial` for your service before you trust it with an update.
 
@@ -44,7 +44,7 @@ Python 3.10 or newer on Linux, Docker with Compose v2. No Python dependencies. M
   service in `with` or `dumps`.
 - **New majors of PostgreSQL and ERPNext** are proven by our tests on small, invented data only: see
   [What is not proven](#what-is-not-proven).
-- Alpha. Try it on a copy of your project first.
+- Try it on a copy of your project first.
 
 ## Install
 

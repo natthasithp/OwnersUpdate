@@ -13,7 +13,6 @@ license-files = ["LICENSE"]
 authors = [{ name = "Natthasith Pongpetch", email = "natthasithp@users.noreply.github.com" }]
 keywords = ["docker", "docker-compose", "update", "rollback", "backup", "restore", "volumes", "renovate", "self-hosted"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: System Administrators",
     "Natural Language :: English",
