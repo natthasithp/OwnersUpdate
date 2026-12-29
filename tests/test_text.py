@@ -6,7 +6,7 @@ import subprocess
 import pytest
 
 from ownersupdate import cli, project, renovate, update
-from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref, step, stops
+from ownersupdate.project import DEFAULTS, Refused, _replace_image, full, policy_refusal, split_ref, step, way
 from ownersupdate.update import Result, Updater, _born
 
 
@@ -49,11 +49,11 @@ TAGS = "latest 6 6.2 6.2-alpine 6.4-alpine 7 7.2-alpine 7.10-alpine 7.10.1-alpin
     ("6.2-alpine", "9.0-alpine", ["7.10-alpine", "8.6-alpine"]), ("6.2-alpine", "8.6-alpine", ["7.10-alpine"]), ("7", "9.0-alpine", ["8.6-alpine"]),
     ("5", "8", ["6", "7"]), ("7.2-alpine", "8.6-alpine", []), ("5.0.1", "8.0.0", [])])
 def test_the_versions_in_between(old, new, want):
-    assert stops(s(), old, new, TAGS) == want
+    assert way(s(), old, new, TAGS) == want
 
 
 def test_a_withdrawn_version_is_no_stop():
-    assert stops(s(withdrawn=["7.10-alpine"]), "6.2-alpine", "8.6-alpine", TAGS) == ["7.2-alpine"]
+    assert way(s(withdrawn=["7.10-alpine"]), "6.2-alpine", "8.6-alpine", TAGS) == ["7.2-alpine"]
 
 
 MINORS = "1.30 1.30.9 1.30.10 1.31.6 1.31.7 1.31.7-rc.1 1.32 1.32.4 1.33.0 2.0.0 2.1.3".split()
@@ -63,7 +63,7 @@ MINORS = "1.30 1.30.9 1.30.10 1.31.6 1.31.7 1.31.7-rc.1 1.32 1.32.4 1.33.0 2.0.0
     ("1.30.4", "1.33.0", ["1.31.7", "1.32.4"]), ("1.32.4", "1.33.0", []), ("1.30.4", "1.30.10", []), ("1.32.4", "2.1.3", ["1.33.0", "2.0.0"]),
     ("1.29.7", "1.31.7", ["1.30.10"])])
 def test_no_minor_version_is_skipped(old, new, want):
-    assert stops(s(steps="minor"), old, new, MINORS) == want
+    assert way(s(steps="minor"), old, new, MINORS) == want
 
 
 @pytest.mark.parametrize("old, new, tags, why", [
@@ -71,7 +71,7 @@ def test_no_minor_version_is_skipped(old, new, want):
     ("1", "3", "1 2 3", "needs versions with a minor number")])
 def test_a_minor_version_that_is_not_there_is_not_jumped_over(old, new, tags, why):
     with pytest.raises(Refused, match=why):
-        stops(s(steps="minor"), old, new, tags.split())
+        way(s(steps="minor"), old, new, tags.split())
 
 
 @pytest.mark.parametrize("fails, tags, status, old, tried", [
@@ -322,9 +322,9 @@ def test_the_tag_of_another_image_of_the_same_program(tag, old, new, want):
 
 def test_steps_that_were_never_published_are_no_gap():
     w, tags = s(steps="listed", tags="x"), "1.30.9 1.32.0 1.32.1 1.34.0".split()
-    assert project.stops(w, "1.30.4", "1.34.0", tags) == ["1.32.1"] and project.skipped(w, "1.30.4", "1.34.0") is None
+    assert project.way(w, "1.30.4", "1.34.0", tags) == ["1.32.1"] and project.skipped(w, "1.30.4", "1.34.0") is None
     with pytest.raises(Refused, match="would skip 1.31"):
-        project.stops(dict(w, steps="minor"), "1.30.4", "1.34.0", tags)
+        project.way(dict(w, steps="minor"), "1.30.4", "1.34.0", tags)
 
 
 def test_builds_of_one_day():
@@ -365,3 +365,16 @@ def test_room_for_a_conversion(monkeypatch, tmp_path, trial, one_disk, ratio, en
             assert ok
         except Refused as e:
             assert not ok and "to convert the data" in str(e)
+
+
+def test_the_names_from_before_0_6_0_still_work(tmp_path, monkeypatch):
+    """scripts and checks of people who use 0.5.0 call these from Python"""
+    assert project.stops("6.2-alpine", "8.6-alpine", TAGS) == way(s(), "6.2-alpine", "8.6-alpine", TAGS)
+    assert project.stops("6.2-alpine", "8.6-alpine", TAGS, ["7.10-alpine"]) == ["7.2-alpine"]
+    asked = []
+    monkeypatch.setattr(project.Project, "set_images", lambda self, refs, write=True: asked.append((refs, write)))
+    p = object.__new__(project.Project)
+    p.set_image("web", "nginx:1.31")
+    p.set_image("web", "nginx:1.31", write=False)
+    p.set_image("web", "nginx:1.31", False, ["worker"])
+    assert asked == [({"web": "nginx:1.31"}, True), ({"web": "nginx:1.31"}, False), ({"web": "nginx:1.31", "worker": "nginx:1.31"}, False)]

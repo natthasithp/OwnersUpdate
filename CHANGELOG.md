@@ -2,6 +2,23 @@
 
 ## 0.6.0
 
+**For users of 0.5.0:** all settings and commands of 0.5.0 are still there. What behaves differently without a change of settings:
+
+- `follow` can choose another version than 0.5.0 did: the newest fix of the present minor while a newer minor waits or has failed, and of
+  several builds of one version the one built last.
+- Tags with text before the version (`release-1.2.3`) follow the policy and the waiting days as other versions do. Before, `policy: minor` refused
+  them, and `policy: all` took every step for a new major.
+- The age of a release is asked from the registry before the download. This needs `docker buildx`; without it, or with a `security` command, the
+  image is pulled first, as before.
+- For scripts that use the Python code: `Project.set_image()` and `project.stops()` work as in 0.5.0. Inside they are now `set_images()`, for
+  several services at once, and `way()`. Functions whose names begin with `_`, and `copies.build()`, have changed.
+
+**Not proven:** the tests use small, invented data only, and this version has not yet run for long on programs with real data. Try each program
+on a copy of your own data first (`plan`, `trial`, `drill`), and keep a backup of your own. After a new major of PostgreSQL, rows are compared by
+number and large objects by size, not by content.
+
+What is new:
+
 - `steps: minor`: no minor version is skipped; each one in between is an update of its own, with its own trial, check and way back. When one
   is not to be had, nothing starts.
 - `migrate` can name another image, `{image, run}`, for programs whose schema tool is not in the server's image. It runs as the service.

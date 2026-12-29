@@ -233,7 +233,7 @@ def builds(settings, old, tag, tags):
                            and re.search(COMMIT, t) and not policy_refusal(settings, old, t)})
 
 
-def stops(settings, old_tag, new_tag, tags):
+def way(settings, old_tag, new_tag, tags):
     """the versions to go by from old to new: the newest one of every major in between (with `steps: minor` or `listed` of every minor),
     spelled like the new one"""
     a, b = (_unit(settings, numbers(t)) for t in (old_tag, new_tag))
@@ -243,12 +243,17 @@ def stops(settings, old_tag, new_tag, tags):
         u = n and _unit(settings, n)
         if u and a and b and a < u < b and spelling(t) == spelling(new_tag) and t.lstrip("vV") not in settings["withdrawn"]:
             out[u] = max(out.get(u, (n, t)), (n, t))
-    way = [out[u][1] for u in sorted(out)]
-    for x, y in zip([old_tag] + way, way + [new_tag]):       # known before the first step, not halfway
+    found = [out[u][1] for u in sorted(out)]
+    for x, y in zip([old_tag] + found, found + [new_tag]):       # known before the first step, not halfway
         why = skipped(settings, x, y)
         if why:
             raise Refused(why + "; `tags` does not name one that is spelled like %s" % new_tag)
-    return way
+    return found
+
+
+def stops(old_tag, new_tag, tags, withdrawn=()):
+    """as way(), major by major: the name from before 0.6.0, for scripts that call it"""
+    return way(dict(DEFAULTS, withdrawn=list(withdrawn)), old_tag, new_tag, tags)
 
 
 def policy_refusal(settings, old_tag, new_tag):
@@ -425,6 +430,10 @@ class Project:
                         os.remove(tmp)
         raise Refused("the image line of %s cannot be changed safely: write it out as `image: name:tag` in the service "
                       "itself, not in something it extends or shares with services that are not in `together`" % ", ".join(refs))
+
+    def set_image(self, service, ref, write=True, also=()):
+        """as set_images(), for one service (and others that get the same image): the name from before 0.6.0, for scripts that call it"""
+        self.set_images({n: ref for n in [service, *also]}, write)
 
     @staticmethod
     def _beside(path, text):

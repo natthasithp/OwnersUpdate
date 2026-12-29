@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from . import convert, copies, project, worker
 from .copies import DRILL
 from .project import (DEFAULTS, NEVER, Refused, builds, candidates, docker, full, inspect, listed, numbers, policy_refusal, running, sh, skipped, split_ref,
-                      step, stops, tag_like, tail, too_early)
+                      step, tag_like, tail, too_early, way)
 
 HELPER = os.environ.get("OWNERSUPDATE_HELPER") or (
     "python:3-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd")
@@ -818,7 +818,7 @@ class Updater:
         if r.returncode or not r.stdout.split():
             raise Refused("`tags` names no versions, so the ones between %s and %s are not known: %s" % (old, tag, tail(r)))
         tags, c = r.stdout.split(), self.p.container(service)
-        return ["%s:%s" % (repo, self._last_built(service, repo, old, old, t, tags, s, c)) for t in stops(s, old, tag, tags)]
+        return ["%s:%s" % (repo, self._last_built(service, repo, old, old, t, tags, s, c)) for t in way(s, old, tag, tags)]
 
     def _locked(self, service, what):
         try:
@@ -988,7 +988,7 @@ class Updater:
             like, r = split_ref(plan["new"])[1], sh(["sh", "-c", s["tags"]])
             if r.returncode or not r.stdout.split():
                 raise Refused("`tags` names no versions: %s" % tail(r))
-            between = stops(s, tags[0], like, r.stdout.split()) if numbers(like) else []
+            between = way(s, tags[0], like, r.stdout.split()) if numbers(like) else []
             if between:
                 raise Refused("%s -> %s would skip %s, and `steps: listed` takes every minor version in turn" % (tags[0], tags[1], between[0]))
         for x in s["check"]:                                 # here before anything stops
