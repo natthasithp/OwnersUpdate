@@ -1,13 +1,13 @@
 # Groups, programs without data, and Temporal
 
-Three kinds of programs that need more than one image line changed, with the settings our own tests run.
+Configuration of three types of programs that require more than a change of one image line. The settings are those used by the tests.
 
 [Back to the main page](../README.md)
 
 ## Programs of several containers
 
-Web, workers and scheduler often run the same image and must change version together. This is ERPNext, as our tests run it
-([the whole compose file](https://github.com/natthasithp/OwnersUpdate/blob/main/tests/erpnext/compose.yaml)); nothing in the tool knows ERPNext:
+Web, workers and scheduler often run the same image and must change version together. The example shows the ERPNext configuration used by the tests
+([the whole compose file](https://github.com/natthasithp/OwnersUpdate/blob/main/tests/erpnext/compose.yaml)); the tool contains no code specific to ERPNext:
 
 ```yaml
     web:
@@ -35,7 +35,7 @@ Web, workers and scheduler often run the same image and must change version toge
   and `version` are those of the service that has the setting. Not with `local_image`.
 - `migrate`: run one after the other in a container of the new image, with the volumes and network of the service, after the copy and
   before anything of the new version starts. When one fails, all goes back. What they print is kept in the run's folder.
-- `caches`: started empty with every change of version, both ways. This is not a detail: with ERPNext 16's entries in its Redis, a restored
+- `caches`: started empty with every change of version, both ways. This is required: with ERPNext 16's entries in its Redis, a restored
   ERPNext 15 answered every page with error 500.
 - The database and the files are copied while everything is stopped, so they belong to the same moment. That copy is the backup and the way
   back; the program's own backup command is not needed for it.
@@ -47,8 +47,8 @@ Web, workers and scheduler often run the same image and must change version toge
 
 ## Programs that keep no data
 
-A proxy, metrics, search, a model server: nothing is copied, only the image changes, and when a check fails the old one comes back. This is
-what our tests run with Traefik, node-exporter, SearXNG and Ollama
+A proxy, metrics, search, a model server: nothing is copied, only the image changes, and when a check fails the old one comes back. The
+example shows the configuration used by the tests for Traefik, node-exporter, SearXNG and Ollama
 ([the whole compose file](https://github.com/natthasithp/OwnersUpdate/blob/main/tests/plain/compose.yaml)):
 
 ```yaml
@@ -75,7 +75,7 @@ what our tests run with Traefik, node-exporter, SearXNG and Ollama
       check: ["ollama list"]
 ```
 
-- **Write a check.** Without data nothing forces you to: with no check and no health check, it only sees whether the container stays up.
+- **A check is recommended.** It is not enforced for services without data: without a check and a health check, only the state of the container is evaluated.
 - With the Docker socket, host rights or devices, a trial is not possible. `trial: auto` says so in its result and updates the real one at
   once, so the service is away until the check has passed or the old version is back.
 - **Only at certain hours:** this tool has no clock of its own. Give that service a line of its own in cron, `ownersupdate update proxy`.
@@ -85,8 +85,8 @@ what our tests run with Traefik, node-exporter, SearXNG and Ollama
 
 ## Tools in another image, and no minor version skipped: Temporal
 
-Temporal's server only starts when its database already has the schema of that version, the tool for that is in another image, and its
-makers want every minor version taken in turn. This is what our tests run
+Temporal's server only starts when its database already has the schema of that version, the tool for that is in another image, and
+every minor version must be installed in sequence. The example shows the configuration used by the tests
 ([the whole compose file](https://github.com/natthasithp/OwnersUpdate/blob/main/tests/temporal/compose.yaml)):
 
 ```yaml

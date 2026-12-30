@@ -1,16 +1,16 @@
 # Trial, drill and a run that was cut off
 
-How an update is tried on a copy first, how the way back is practised, and what happens after a crash.
+Trial of an update on a copy, test of the rollback, and behavior after a crash.
 
 [Back to the main page](../README.md)
 
 ## Trial and drill: first on a copy
 
-`trial` starts the new version on a copy of your data and runs your checks there. If it fails, your service never saw the new
-version. An update does this first by itself when a copy is possible, and stops when it fails; when no copy is possible it says
+`trial` starts the new version on a copy of your data and runs your checks there. If it fails, the service remains
+unchanged. An update does this first by itself when a copy is possible, and stops when it fails; when no copy is possible it says
 why and goes on without. `trial: true` never goes on without, `trial: false` or `update --no-trial` leaves it out.
 
-`drill` asks the other question: does the way back work? On the copy it starts the old version, updates it, lets the check fail
+`drill` tests the rollback. On the copy it starts the old version, updates it, lets the check fail
 on purpose, goes back, and looks whether the old version runs with the old data. Do it once before you trust a service to this
 tool, and now and then after that. `drill app --copy last` does it with the copy kept from the last update, and so tests that
 this backup can be used; the service is not stopped for it.
@@ -50,7 +50,7 @@ Unlike `check_host` it does not go through this machine's ports, or a proxy in f
 up. The next `update` of that service does the same before anything else, and starts no new update that time.
 
 - Cut off before the new version was there: the old version is started again.
-- Cut off while `migrate` or `convert` worked on the data: nobody could use the new version yet, so the old one comes back with its data.
+- Cut off while `migrate` or `convert` worked on the data: the new version was not yet in use, so the old one comes back with its data.
   The next `update` tries again from the start.
 - Cut off after that: people may have used the new version since, so **its data is never replaced without you**. When it runs and
   passes the checks, it stays, with everything written meanwhile. Otherwise nothing is touched, the exit code is 3, and you

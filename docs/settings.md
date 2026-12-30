@@ -1,6 +1,6 @@
 # Settings
 
-Everything that can stand under `x-ownersupdate` in the compose file.
+Reference of all keys under `x-ownersupdate` in the compose file.
 
 [Back to the main page](../README.md)
 
@@ -51,7 +51,7 @@ Under `services: <name>:`, or under `defaults:` for all.
 
 ## Counts that must not fall
 
-A new version can start well with half of the data gone. Say what to count:
+A new version can start successfully with incomplete data. `counts` defines the values to compare:
 
 ```yaml
     app:

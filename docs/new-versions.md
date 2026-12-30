@@ -1,6 +1,6 @@
 # Which version, and when
 
-How the next version is found, how long a release waits, and how several majors, own images and Renovate fit in.
+Version selection, minimum release age, stepwise major updates, locally built images and Renovate rules.
 
 [Back to the main page](../README.md)
 

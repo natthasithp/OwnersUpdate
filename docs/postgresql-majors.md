@@ -1,6 +1,6 @@
 # A new PostgreSQL major
 
-A new major of PostgreSQL cannot read the files of the old one. This is how the data gets across.
+A new major version of PostgreSQL cannot read the data files of the previous one. This page describes the transfer of the data.
 
 [Back to the main page](../README.md)
 
@@ -31,7 +31,7 @@ A minor step is an update like any other. For a new major, the whole server is c
 
 A dump also makes every index new, so it may go from an Alpine image to a Debian one. `pg_upgrade` is faster, but needs both versions in one image.
 
-- **It refuses** what a dump would lose: tablespaces, replication slots, subscriptions, prepared transactions, and databases that let nobody in.
+- **It refuses** what a dump would lose: tablespaces, replication slots, subscriptions, prepared transactions, and databases that do not accept connections.
 - A materialized view is filled anew, so one that was out of date is up to date afterwards. That is no difference, and its rows are not compared.
 - Not carried over: other files you put into the data folder, such as certificates. If the server cannot start without them, the update fails.
 - The superuser must be able to log in on the server's own socket, by `trust` (as in the official image) or with `POSTGRES_PASSWORD`.

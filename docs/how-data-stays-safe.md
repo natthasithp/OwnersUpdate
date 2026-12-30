@@ -1,6 +1,6 @@
 # How the data stays safe
 
-What is checked before the service stops, and in which order the data is moved.
+Preconditions verified before the service stops, and the order in which data is moved.
 
 [Back to the main page](../README.md)
 
